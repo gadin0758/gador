@@ -16,6 +16,7 @@
 #include "ui/compositor/layer.h"
 #include "ui/gfx/canvas.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/views/widget/widget.h"
 
 namespace agent_kernel::views_ui {
 
@@ -94,6 +95,10 @@ void GadorAiAuraOverlay::PollAgentState() {
 }
 
 void GadorAiAuraOverlay::OnAnimationTick() {
+  if (!GetVisible() || !GetWidget() || !GetWidget()->IsVisible() ||
+      GetWidget()->IsMinimized()) {
+    return;
+  }
   pulse_phase_ += 0.085;
   if (pulse_phase_ > 6.28318530718) {
     pulse_phase_ -= 6.28318530718;

@@ -33,6 +33,7 @@ mkdir -p "$OUT_DIR"
 cat > "$OUT_DIR/args.gn" <<EOF
 # gador fast incremental developer build
 is_debug = false
+dcheck_always_on = false
 is_component_build = true
 is_official_build = false
 symbol_level = 0
