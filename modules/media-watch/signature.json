@@ -1,0 +1,15 @@
+{
+  "schema": "gador-module-sig-v1",
+  "algorithm": "ed25519",
+  "moduleId": "media-watch",
+  "version": "0.1.0",
+  "keyId": "gador-official-v1",
+  "signedAt": "2026-11-25T04:35:56.051Z",
+  "packageDigest": "5e187138382fdb0ee5e4ce8f691a46dd2d9e047d079323dcab8db60a4f9091f4",
+  "files": {
+    "index.mjs": "8ff0fa57d18bfc84d7c165e05468a6839185c6914b3570c7f14997cde8cf2cad",
+    "module.json": "510e2ec137f36dd6e5f4d14c92460df811ed0b7ca09ca61b7a48a2758ca40a45",
+    "README.md": "1e8e264a887d786bd4937d4dc393f548c8d93da3883bdfad9881c31550b1567e"
+  },
+  "signature": "tjVEa5FlZ7kak/SxOjh4z4LZ7fVEhQ3EPjsq1kicS3A2c4rsvs6oRppmn3aSsTzLGc+tEWdZrs5lF2PXXeIDAg=="
+}

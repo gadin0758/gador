@@ -8,3 +8,12 @@ dist/
 modules/vpn/
 modules/privacy-shield/
 
+# Private user VPN configs, sidecar secrets & credentials (NEVER commit or upload)
+*.local.yaml
+*.local.yml
+flclash*.yaml
+flclash*.yml
+vpn-secrets/
+private-vpn/
+
+

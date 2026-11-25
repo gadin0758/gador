@@ -1,0 +1,146 @@
+{
+  "id": "media-watch",
+  "name": "Gador 双模视频流感知模块",
+  "version": "0.1.0",
+  "category": "media",
+  "optional": true,
+  "requiresSeparateInstall": true,
+  "description": "面向原生视频与软件渲染（WASM/Canvas/WebGL）播放器的独立双模视频流感知模块，内置「稳定好用 (stable)」与「省 Token (economy)」两档预设，支持 Viz 合成层裁切防黑屏、本地帧差去重、时间戳宫格拼图与字幕/弹幕融合。",
+  "entry": "./index.mjs",
+  "readme": "./README.md",
+  "integration": {
+    "uiSlots": [
+      {
+        "route": "chrome://settings/media-watch",
+        "menuId": "media-watch",
+        "label": "视频流感知 (双模)"
+      }
+    ],
+    "httpRoutes": [
+      "GET /api/media-watch",
+      "POST /api/media-watch"
+    ],
+    "mcpTools": [
+      "media_watch_get",
+      "media_watch_set",
+      "media_inspect",
+      "media_watch_digest",
+      "media_control"
+    ],
+    "mcpResources": [
+      "gador://media-watch"
+    ],
+    "mcpPrompts": [
+      "watch_video_stream"
+    ],
+    "cliCommands": [
+      "gador-ctl media get",
+      "gador-ctl media set",
+      "gador-ctl media inspect <pageId>",
+      "gador-ctl media digest <pageId>",
+      "gador-ctl media control <pageId> <action>"
+    ],
+    "extensionDir": null
+  },
+  "storage": {
+    "configFile": "~/.config/gador/media-watch.json"
+  },
+  "settingsSchema": [
+    {
+      "key": "mode",
+      "label": "默认观看预设",
+      "description": "stable（稳定好用：2×2 高清宫格、低阈值防漏帧）或 economy（省 Token：3×3 紧凑宫格、强帧差去重、文本优先）",
+      "feature": "media-watch",
+      "slot": "ai",
+      "type": "select",
+      "default": "stable",
+      "options": [
+        { "value": "stable", "label": "稳定好用 (stable)" },
+        { "value": "economy", "label": "极致省 Token (economy)" }
+      ]
+    },
+    {
+      "key": "grid",
+      "label": "宫格打包布局",
+      "description": "将筛选后的关键变化帧拼成单张带时间戳图，大幅降低视觉 Token 消耗",
+      "feature": "media-watch",
+      "slot": "ai",
+      "type": "select",
+      "default": "2x2",
+      "options": [
+        { "value": "1x1", "label": "单帧 (1×1)" },
+        { "value": "2x2", "label": "四宫格 (2×2)" },
+        { "value": "3x3", "label": "九宫格 (3×3)" }
+      ]
+    },
+    {
+      "key": "sampleIntervalMs",
+      "label": "采样间隔 (ms)",
+      "description": "本地抽帧比对周期（不满足变化阈值的帧将在本地直接丢弃，0 Token）",
+      "feature": "media-watch",
+      "slot": "ai",
+      "type": "number",
+      "default": 1200,
+      "min": 400,
+      "max": 15000
+    },
+    {
+      "key": "diffThreshold",
+      "label": "本地帧差去重阈值",
+      "description": "0-60；数值越小越敏感（稳定模式建议 6），数值越大去重越激进（省 Token 建议 14）",
+      "feature": "media-watch",
+      "slot": "ai",
+      "type": "number",
+      "default": 6,
+      "min": 0,
+      "max": 60
+    },
+    {
+      "key": "jpegQuality",
+      "label": "JPEG 压缩质量",
+      "description": "裁切关键帧及宫格图的输出质量（25-95）",
+      "feature": "media-watch",
+      "slot": "ai",
+      "type": "number",
+      "default": 72,
+      "min": 25,
+      "max": 95
+    },
+    {
+      "key": "includeSubtitles",
+      "label": "同步采集字幕轨道",
+      "description": "采集页面 CC 字幕与 HTML5 TextTrack 文本与画面对齐",
+      "feature": "media-watch",
+      "slot": "ai",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "includeDanmaku",
+      "label": "同步采集弹幕摘要",
+      "description": "采集视频播放器实时可见弹幕文本辅助理解语境",
+      "feature": "media-watch",
+      "slot": "ai",
+      "type": "boolean",
+      "default": true
+    }
+  ],
+  "securityBoundary": {
+    "securityTier": "standard",
+    "vizCompositorClipOnly": true,
+    "zeroDomMutation": true,
+    "respectsHumanTakeover": true,
+    "presets": ["stable", "economy"]
+  },
+  "sandbox": {
+    "runtime": "bubblewrap",
+    "maxMemoryMb": 64,
+    "allowNetwork": false,
+    "idleTimeoutMs": 60000
+  },
+  "compatibility": {
+    "exclusiveGroups": [],
+    "conflictsWith": [],
+    "requires": []
+  }
+}

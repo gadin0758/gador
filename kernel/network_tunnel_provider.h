@@ -32,8 +32,11 @@ struct TunnelConfig {
   // e.g. "socks5://127.0.0.1:10808", "https://...", or "unix:///path/to.sock"
   std::optional<std::string> endpoint;
   std::optional<std::string> doh_server;
-  std::vector<std::string> bypass_list = {"localhost", "127.0.0.1"};
+  std::vector<std::string> bypass_list = {"localhost", "127.0.0.1", "::1"};
   std::string webrtc_policy = "disable_non_proxied_udp";
+  // IPv6 is disabled by default to prevent dual-stack stalls and IPv6 leaks;
+  // opt-in on demand via "prefer_ipv4" or "auto".
+  std::string ipv6_policy = "disable";
   bool fail_closed = true;
 };
 
@@ -73,6 +76,8 @@ class NetworkTunnelProvider {
       const std::optional<std::string>& scope = std::nullopt) const;
 
  private:
+  static bool IsValidIPv6Policy(const std::string& policy);
+  void ApplyIPv6PolicyToNetworkService(const std::string& ipv6_policy) const;
   net::ProxyConfig BuildEffectiveProxyConfig(const TunnelStatus& status) const;
   void PushProxyConfigIfBound(const std::string& scope,
                               const TunnelStatus& status);

@@ -1,12 +1,31 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import path from "node:path";
 import { AgentKernelClient } from "../protocol/index.mjs";
+import {
+  getMediaWatchState,
+  inspectMediaPage,
+  runMediaControl,
+  runMediaWatchDigest,
+  updateMediaWatch,
+} from "../protocol/media-watch-store.mjs";
 import {
   buildPrivacyAuditExpression,
   getPrivacyShieldState,
   PRIVACY_SHIELD_FLAG_KEYS,
   updatePrivacyShield,
 } from "../protocol/privacy-shield-store.mjs";
+import {
+  applyAutoVpnProfileToKernel,
+  ensureVpnSidecar,
+  getSidecarStatus,
+  importYamlSidecarProfile,
+  listSidecarProxyGroups,
+  selectSidecarNode,
+  stopVpnSidecar,
+  switchActiveVpnProfile,
+} from "../protocol/vpn-sidecar.mjs";
+import { getVpnStoreState } from "../protocol/vpn-store.mjs";
 
 function resolveSocketPath(flagValue) {
   if (flagValue) return flagValue;
@@ -58,11 +77,23 @@ Commands:
   takeover release <spaceId>
   dialog handle <pageId> (--accept | --dismiss) [--prompt <text>]
   cdp <pageId> <cdpMethod> [jsonParams]
-  network set --mode <strict_tunnel|direct_only|custom> [--scope <browser|space:id>] [--endpoint <url>] [--doh <url>] [--fail-closed]
+  network set --mode <strict_tunnel|direct_only|custom> [--scope <browser|space:id>] [--endpoint <url>] [--doh <url>] [--ipv6 <disable|prefer_ipv4|auto>] [--fail-closed]
   network status [scope]
+  vpn list
+  vpn import <yamlPath> [--id <id>] [--name <name>] [--port <17890>] [--ctrl-port <19090>] [--ipv6 <disable|prefer_ipv4|auto>] [--no-activate]
+  vpn switch <profileId|direct>
+  vpn nodes [profileId]
+  vpn select-node <group> <node> [profileId]
+  vpn sidecar <start|stop|status> [profileId]
+  vpn auto-apply
   privacy get
   privacy set [--level <off|standard|strict>] [--canvasFarbling <true|false>] [--webglFarbling <true|false>] [--audioFarbling <true|false>] [--clientRectsJitter <true|false>] [--hardwareNormalization <true|false>] [--gpcHeader <true|false>] [--hideAutomationHints <true|false>]
   privacy audit <pageId>
+  media get
+  media set [--mode <stable|economy>] [--grid <1x1|2x2|3x3>] [--interval <ms>] [--diff <0-60>] [--quality <25-95>]
+  media inspect <pageId>
+  media digest <pageId> [--mode <stable|economy>] [--duration <sec>] [--out <file.jpg>]
+  media control <pageId> <play|pause|toggle|seek|rate|mute|unmute> [value]
   rpc <method> [jsonParams]
 `;
   process.stdout.write(usage);
@@ -78,11 +109,94 @@ async function main() {
   const socketPath = resolveSocketPath(
     typeof flags.socket === "string" ? flags.socket : undefined
   );
+  const [cmd, sub, ...rest] = positionals;
+
+  // VPN profile & isolated sidecar management works both online and offline.
+  if (cmd === "vpn") {
+    let result;
+    const store = getVpnStoreState();
+    const resolveTargetProfile = (maybeId) => {
+      const id = maybeId || store.profiles.find((p) => p.autoApply)?.id;
+      const found = store.profiles.find((p) => p.id === id);
+      if (!found) {
+        throw new Error(
+          `VPN profile not found (${id || "none active"}). Run "gador-ctl vpn list" to see available profiles.`
+        );
+      }
+      return found;
+    };
+
+    if (sub === "list") {
+      const profiles = [];
+      for (const p of store.profiles) {
+        profiles.push({
+          id: p.id,
+          name: p.name,
+          scope: p.scope,
+          mode: p.mode,
+          endpoint: p.endpoint,
+          ipv6Policy: p.ipv6Policy || "disable",
+          autoApply: Boolean(p.autoApply),
+          sidecar: p.sidecar ? await getSidecarStatus(p) : null,
+        });
+      }
+      result = {
+        storeDir: store.storeDir,
+        activeAutoProfile: profiles.find((p) => p.autoApply)?.id || "direct_only",
+        profiles,
+      };
+    } else if (sub === "import") {
+      const yamlPath = rest[0];
+      if (!yamlPath) {
+        throw new Error("Usage: gador-ctl vpn import <yamlPath> [--id <id>] [--port <17890>]");
+      }
+      result = importYamlSidecarProfile(yamlPath, {
+        id: typeof flags.id === "string" ? flags.id : undefined,
+        name: typeof flags.name === "string" ? flags.name : undefined,
+        port: flags.port ? Number(flags.port) : 17890,
+        controllerPort: flags["ctrl-port"] ? Number(flags["ctrl-port"]) : 19090,
+        ipv6Policy: typeof flags.ipv6 === "string" ? flags.ipv6 : "disable",
+        activate: !flags["no-activate"],
+        actor: "user",
+      });
+    } else if (sub === "switch") {
+      const targetId = rest[0];
+      if (!targetId) {
+        throw new Error("Usage: gador-ctl vpn switch <profileId|direct>");
+      }
+      result = await switchActiveVpnProfile(targetId, socketPath, { actor: "user" });
+    } else if (sub === "nodes") {
+      const prof = resolveTargetProfile(rest[0]);
+      await ensureVpnSidecar(prof);
+      result = await listSidecarProxyGroups(prof);
+    } else if (sub === "select-node") {
+      const [group, node, maybeId] = rest;
+      if (!group || !node) {
+        throw new Error("Usage: gador-ctl vpn select-node <group> <node> [profileId]");
+      }
+      const prof = resolveTargetProfile(maybeId);
+      await ensureVpnSidecar(prof);
+      result = await selectSidecarNode(prof, group, node);
+    } else if (sub === "sidecar") {
+      const [action, maybeId] = rest;
+      const prof = resolveTargetProfile(maybeId);
+      if (action === "start") result = await ensureVpnSidecar(prof);
+      else if (action === "stop") result = await stopVpnSidecar(prof.sidecar?.id || prof.id);
+      else if (action === "status") result = await getSidecarStatus(prof);
+      else throw new Error("Usage: gador-ctl vpn sidecar <start|stop|status> [profileId]");
+    } else if (sub === "auto-apply") {
+      result = await applyAutoVpnProfileToKernel(socketPath);
+    } else {
+      throw new Error(`Unknown vpn subcommand: ${sub || "(missing)"}`);
+    }
+    process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    return;
+  }
+
   const client = new AgentKernelClient({ socketPath });
   await client.connect();
 
   try {
-    const [cmd, sub, ...rest] = positionals;
     let result;
 
     if (cmd === "capabilities") {
@@ -144,6 +258,7 @@ async function main() {
         mode,
         endpoint: typeof flags.endpoint === "string" ? flags.endpoint : undefined,
         dohServer: typeof flags.doh === "string" ? flags.doh : undefined,
+        ipv6Policy: typeof flags.ipv6 === "string" ? flags.ipv6 : "disable",
         failClosed:
           flags["fail-closed"] !== undefined
             ? flags["fail-closed"] !== "false"
@@ -180,6 +295,49 @@ async function main() {
         pageSignals,
         networkRoutes: net.routes || [],
       };
+    } else if (cmd === "media" && sub === "get") {
+      result = getMediaWatchState();
+    } else if (cmd === "media" && sub === "set") {
+      const patch = {};
+      if (typeof flags.mode === "string") patch.mode = flags.mode;
+      else if (rest[0] && ["stable", "economy"].includes(rest[0])) patch.mode = rest[0];
+      if (typeof flags.grid === "string") patch.grid = flags.grid;
+      if (flags.interval !== undefined) patch.sampleIntervalMs = Number(flags.interval);
+      if (flags.diff !== undefined) patch.diffThreshold = Number(flags.diff);
+      if (flags.quality !== undefined) patch.jpegQuality = Number(flags.quality);
+      result = updateMediaWatch(patch, { actor: "user" });
+    } else if (cmd === "media" && sub === "inspect") {
+      const pageId = rest[0];
+      if (!pageId) throw new Error("Usage: gador-ctl media inspect <pageId>");
+      result = await inspectMediaPage(client, pageId);
+    } else if (cmd === "media" && sub === "digest") {
+      const pageId = rest[0];
+      if (!pageId) throw new Error("Usage: gador-ctl media digest <pageId> [--mode stable|economy] [--duration sec] [--out file.jpg]");
+      const digest = await runMediaWatchDigest(client, pageId, {
+        mode: typeof flags.mode === "string" ? flags.mode : undefined,
+        durationSec: flags.duration !== undefined ? Number(flags.duration) : undefined,
+        grid: typeof flags.grid === "string" ? flags.grid : undefined,
+        diffThreshold: flags.diff !== undefined ? Number(flags.diff) : undefined,
+        jpegQuality: flags.quality !== undefined ? Number(flags.quality) : undefined,
+        forceImage: Boolean(flags.out),
+      });
+      if (digest?.__mcpImage && digest.data && typeof flags.out === "string") {
+        fs.writeFileSync(flags.out, Buffer.from(digest.data, "base64"));
+        result = { ...digest.summary, savedImage: flags.out };
+      } else if (digest?.__mcpImage) {
+        result = { ...digest.summary, imageBase64Length: (digest.data || "").length };
+      } else {
+        result = digest;
+      }
+    } else if (cmd === "media" && sub === "control") {
+      const [pageId, action, rawVal] = rest;
+      if (!pageId || !action) {
+        throw new Error("Usage: gador-ctl media control <pageId> <play|pause|toggle|seek|rate|mute|unmute> [value]");
+      }
+      result = await runMediaControl(client, pageId, {
+        action,
+        value: rawVal !== undefined ? Number(rawVal) : undefined,
+      });
     } else if (cmd === "rpc") {
       const params = rest[0] ? JSON.parse(rest[0]) : {};
       result = await client.call(sub, params);

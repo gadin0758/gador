@@ -36,7 +36,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const MODULES_CATALOG_DIR = __dirname;
 
-export const KNOWN_MODULE_IDS = ["vpn", "privacy-shield"];
+export const KNOWN_MODULE_IDS = ["vpn", "privacy-shield", "media-watch"];
 
 export function resolveModulesRegistryPath() {
   if (process.env.GADOR_MODULES_FILE) {
@@ -590,6 +590,11 @@ export function uninstallModule(moduleId, { purge = false } = {}) {
       const vpnDir =
         process.env.GADOR_VPN_STORE_DIR || path.join(cfgBase, "gador", "vpn");
       if (fs.existsSync(vpnDir)) fs.rmSync(vpnDir, { recursive: true, force: true });
+    } else if (moduleId === "media-watch") {
+      const mwFile =
+        process.env.GADOR_MEDIA_WATCH_FILE ||
+        path.join(cfgBase, "gador", "media-watch.json");
+      if (fs.existsSync(mwFile)) fs.rmSync(mwFile, { force: true });
     }
     const customSettingsPath = moduleSettingsFilePath(moduleId);
     if (fs.existsSync(customSettingsPath)) {

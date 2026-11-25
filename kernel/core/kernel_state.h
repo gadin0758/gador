@@ -62,8 +62,9 @@ struct TunnelPolicy {
   RouteMode mode = RouteMode::kDirectOnly;
   std::optional<std::string> endpoint;
   std::optional<std::string> doh_server;
-  std::vector<std::string> bypass_list = {"localhost", "127.0.0.1"};
+  std::vector<std::string> bypass_list = {"localhost", "127.0.0.1", "::1"};
   std::string webrtc_policy = "disable_non_proxied_udp";
+  std::string ipv6_policy = "disable";  // disable | prefer_ipv4 | auto
   bool os_proxy_disabled = true;
   bool fail_closed = false;
   bool tunnel_healthy = true;

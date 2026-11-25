@@ -11,35 +11,88 @@ export class ProtocolError extends Error {
   }
 }
 
+function isTransportDisconnectError(err) {
+  if (!err) return false;
+  if (err instanceof ProtocolError) return false;
+  const code = String(err.code || "");
+  if (
+    code === "EPIPE" ||
+    code === "ECONNRESET" ||
+    code === "ECONNREFUSED" ||
+    code === "ENOENT" ||
+    code === "ERR_STREAM_WRITE_AFTER_END" ||
+    code === "ERR_SOCKET_CLOSED"
+  ) {
+    return true;
+  }
+  const msg = String(err.message || "");
+  return (
+    msg.includes("UDS connection closed") ||
+    msg.includes("Client is not connected") ||
+    msg.includes("This socket has been ended") ||
+    msg.includes("write EPIPE")
+  );
+}
+
 export class AgentKernelClient extends EventEmitter {
   #socket = null;
   #decoder = new FrameDecoder();
   #nextId = 1;
   #pending = new Map();
   #defaultTimeoutMs;
+  #autoReconnect;
+  #beforeReconnect;
+  #connectPromise = null;
+  #closing = false;
 
-  constructor({ socketPath, timeoutMs = 15000 } = {}) {
+  constructor({
+    socketPath,
+    timeoutMs = 15000,
+    autoReconnect = false,
+    beforeReconnect = null,
+  } = {}) {
     super();
     this.socketPath = socketPath;
     this.#defaultTimeoutMs = timeoutMs;
+    this.#autoReconnect = Boolean(autoReconnect);
+    this.#beforeReconnect = typeof beforeReconnect === "function" ? beforeReconnect : null;
+  }
+
+  get connected() {
+    return Boolean(this.#socket && !this.#socket.destroyed && this.#socket.writable);
   }
 
   async connect() {
-    if (this.#socket) return;
-    await new Promise((resolve, reject) => {
-      const sock = net.createConnection(this.socketPath);
-      const onError = (err) => {
-        sock.destroy();
-        reject(err);
-      };
-      sock.once("error", onError);
-      sock.once("connect", () => {
-        sock.off("error", onError);
-        this.#socket = sock;
-        this.#wireSocket(sock);
-        resolve();
+    if (this.connected) return;
+    if (this.#connectPromise) return this.#connectPromise;
+
+    this.#closing = false;
+    this.#connectPromise = (async () => {
+      if (this.#beforeReconnect) {
+        await this.#beforeReconnect(this.socketPath);
+      }
+      await new Promise((resolve, reject) => {
+        const sock = net.createConnection(this.socketPath);
+        const onError = (err) => {
+          sock.destroy();
+          reject(err);
+        };
+        sock.once("error", onError);
+        sock.once("connect", () => {
+          sock.off("error", onError);
+          this.#decoder = new FrameDecoder();
+          this.#socket = sock;
+          this.#wireSocket(sock);
+          resolve();
+        });
       });
-    });
+    })();
+
+    try {
+      await this.#connectPromise;
+    } finally {
+      this.#connectPromise = null;
+    }
   }
 
   #wireSocket(sock) {
@@ -77,12 +130,15 @@ export class AgentKernelClient extends EventEmitter {
     });
 
     const rejectAll = (reason) => {
+      // Ignore stale socket close/error events if a newer connection already replaced it.
+      if (this.#socket !== sock) return;
+      this.#socket = null;
+      this.#decoder = new FrameDecoder();
       for (const [id, entry] of this.#pending) {
         clearTimeout(entry.timer);
         entry.reject(reason);
         this.#pending.delete(id);
       }
-      this.#socket = null;
       this.emit("close");
     };
 
@@ -90,11 +146,12 @@ export class AgentKernelClient extends EventEmitter {
     sock.on("error", (err) => rejectAll(err));
   }
 
-  call(method, params = {}, timeoutMs = this.#defaultTimeoutMs) {
-    if (!this.#socket) {
+  #sendOnce(method, params, timeoutMs) {
+    if (!this.connected) {
       return Promise.reject(new Error("Client is not connected"));
     }
     const id = this.#nextId++;
+    const sock = this.#socket;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(id);
@@ -107,14 +164,61 @@ export class AgentKernelClient extends EventEmitter {
       }, timeoutMs);
 
       this.#pending.set(id, { resolve, reject, timer });
-      this.#socket.write(encodeFrame({ id, method, params }));
+      try {
+        sock.write(encodeFrame({ id, method, params }), (writeErr) => {
+          if (writeErr) {
+            const entry = this.#pending.get(id);
+            if (entry) {
+              this.#pending.delete(id);
+              clearTimeout(entry.timer);
+              entry.reject(writeErr);
+            }
+          }
+        });
+      } catch (err) {
+        this.#pending.delete(id);
+        clearTimeout(timer);
+        reject(err);
+      }
     });
   }
 
+  async call(method, params = {}, timeoutMs = this.#defaultTimeoutMs) {
+    if (!this.#autoReconnect) {
+      return this.#sendOnce(method, params, timeoutMs);
+    }
+
+    if (!this.connected) {
+      await this.connect();
+    }
+
+    try {
+      return await this.#sendOnce(method, params, timeoutMs);
+    } catch (err) {
+      if (this.#closing || !isTransportDisconnectError(err)) {
+        throw err;
+      }
+      // Socket died mid-flight (e.g. gador restarted): tear down dead socket,
+      // reconnect once, and retry the RPC cleanly.
+      if (this.#socket) {
+        const dead = this.#socket;
+        this.#socket = null;
+        this.#decoder = new FrameDecoder();
+        try {
+          dead.destroy();
+        } catch {}
+      }
+      await this.connect();
+      return this.#sendOnce(method, params, timeoutMs);
+    }
+  }
+
   async close() {
+    this.#closing = true;
     if (!this.#socket) return;
     const sock = this.#socket;
     this.#socket = null;
+    this.#decoder = new FrameDecoder();
     await new Promise((resolve) => {
       sock.once("close", resolve);
       sock.end();

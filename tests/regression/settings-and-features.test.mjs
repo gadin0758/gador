@@ -879,7 +879,8 @@ test("Comprehensive Settings, Personalization, Space Separation, VPN Archive/Bac
         params: { uri: "gador://modules" },
       });
       const modResJson = JSON.parse(modResRead.result.contents[0].text);
-      assert.equal(modResJson.modules.length, 2);
+      const modIds = modResJson.modules.map((m) => m.id).sort();
+      assert.ok(modIds.includes("vpn") && modIds.includes("privacy-shield") && modIds.includes("media-watch"));
 
       // 4. Disable -> write blocked -> re-enable -> works
       await fetch(`${ui.url}/api/modules/privacy-shield/toggle`, {

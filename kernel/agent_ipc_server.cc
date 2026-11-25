@@ -160,6 +160,7 @@ base::DictValue TunnelToDict(const TunnelStatus& t) {
   d.Set("mode", RouteModeToString(t.config.mode));
   d.Set("osProxyDisabled", t.os_proxy_disabled);
   d.Set("webrtcPolicy", t.config.webrtc_policy);
+  d.Set("ipv6Policy", t.config.ipv6_policy);
   d.Set("failClosed", t.config.fail_closed);
   d.Set("tunnelHealthy", t.tunnel_healthy);
   return d;
@@ -388,6 +389,7 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
     features.Append("hot-view-mount");
     features.Append("non-blocking-dialogs");
     features.Append("independent-vpn-tunnel");
+    features.Append("ipv6-optimization");
     features.Append("webmcp-ready");
     features.Append("windowless-daemon");
     features.Append("credential-payment-guard");
@@ -819,6 +821,15 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
     }
     if (const std::string* wp = params.FindString("webrtcPolicy")) {
       cfg.webrtc_policy = *wp;
+    }
+    if (const std::string* v6 = params.FindString("ipv6Policy")) {
+      if (*v6 != "disable" && *v6 != "prefer_ipv4" && *v6 != "auto") {
+        reply_promise->set_value(MakeErrorReply(
+            id, "ERR_INVALID_PARAMS",
+            "Invalid ipv6Policy (expected disable, prefer_ipv4, or auto)"));
+        return;
+      }
+      cfg.ipv6_policy = *v6;
     }
     cfg.fail_closed = params.FindBool("failClosed")
                           .value_or(cfg.mode == RouteMode::kStrictTunnel);

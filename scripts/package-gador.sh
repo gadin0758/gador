@@ -90,12 +90,72 @@ has_user_data_dir() {
   return 1
 }
 
+has_load_extension() {
+  for arg in "$@"; do
+    case "$arg" in
+      --load-extension|--load-extension=*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+MOD_EXTS="$(node "$ROOT/modules/cli.mjs" extensions 2>/dev/null || true)"
+MOD_EXT_FLAGS=()
+if [ -n "$MOD_EXTS" ]; then
+  MOD_EXT_FLAGS=(--load-extension="$MOD_EXTS")
+fi
+
+# IPv6 optimization (disabled by default; opt-in on demand via GADOR_IPV6_POLICY=auto|prefer_ipv4
+# or browser-scope VPN profile ipv6Policy): prevents AAAA probe stalls and IPv6 leaks.
+GADOR_IPV6_MODE="${GADOR_IPV6_POLICY:-}"
+if [ -z "$GADOR_IPV6_MODE" ] && [ -f "$GADOR_DATA_DIR/vpn/profiles.json" ]; then
+  GADOR_IPV6_MODE="$(GADOR_DATA_DIR="$GADOR_DATA_DIR" node -e '
+    const fs = require("fs");
+    const path = require("path");
+    try {
+      const doc = JSON.parse(fs.readFileSync(path.join(process.env.GADOR_DATA_DIR, "vpn", "profiles.json"), "utf8"));
+      const p = (doc.profiles || []).find((x) => x && x.scope === "browser");
+      if (p && ["disable", "prefer_ipv4", "auto"].includes(p.ipv6Policy)) {
+        process.stdout.write(p.ipv6Policy);
+      }
+    } catch {}
+  ' 2>/dev/null || true)"
+fi
+case "$GADOR_IPV6_MODE" in
+  auto)
+    IPV6_OPT_FLAGS=(--enable-features=HappyEyeballsV3,EnableIPv6ReachabilityOverride)
+    ;;
+  prefer_ipv4)
+    IPV6_OPT_FLAGS=(--enable-features=HappyEyeballsV3 --disable-features=EnableIPv6ReachabilityOverride)
+    ;;
+  *)
+    # Default ("disable"): IPv6 off unless explicitly requested; HappyEyeballsV3 avoids dual-stack stalls.
+    IPV6_OPT_FLAGS=(--enable-features=HappyEyeballsV3 --disable-features=EnableIPv6ReachabilityOverride)
+    ;;
+esac
+
+# Optional auto-apply of user's active browser-level VPN profile (and isolated private sidecar).
+# Private VPN configs live strictly in ~/.config/gador/vpn/ and are NEVER bundled in the repo.
+maybe_autostart_vpn() {
+  if [ "${GADOR_VPN_NO_AUTO:-0}" = "1" ]; then
+    return 0
+  fi
+  if [ ! -f "$GADOR_DATA_DIR/vpn/profiles.json" ]; then
+    return 0
+  fi
+  local sock="${AGENT_KERNEL_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/gador/ctl.sock}"
+  (node "$ROOT/clients/cli/gador-ctl.mjs" vpn auto-apply --socket "$sock" >/dev/null 2>&1 &)
+}
+
 # Default to desktop windowless daemon mode unless --desktop or explicit engine flags are passed
 if [ $# -eq 0 ]; then
+  maybe_autostart_vpn
   exec "$ROOT/lib/gador-engine/gador-bin" \
     --agent-daemon \
     --user-data-dir="$GADOR_DATA_DIR" \
-    --class=gador
+    --class=gador \
+    "${IPV6_OPT_FLAGS[@]}" \
+    "${MOD_EXT_FLAGS[@]}"
 elif [ "${1:-}" = "--desktop" ]; then
   shift
   SOCK="${AGENT_KERNEL_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/gador/ctl.sock}"
@@ -173,7 +233,6 @@ elif [ "${1:-}" = "--desktop" ]; then
   if [ -d "$EXT_DIR" ]; then
     EXT_LIST="$EXT_DIR"
   fi
-  MOD_EXTS="$(node "$ROOT/modules/cli.mjs" extensions 2>/dev/null || true)"
   if [ -n "$MOD_EXTS" ]; then
     if [ -n "$EXT_LIST" ]; then
       EXT_LIST="${EXT_LIST},${MOD_EXTS}"
@@ -184,9 +243,11 @@ elif [ "${1:-}" = "--desktop" ]; then
   if [ -n "$EXT_LIST" ]; then
     EXT_FLAGS=(--load-extension="$EXT_LIST")
   fi
+  maybe_autostart_vpn
   exec "$ROOT/lib/gador-engine/gador-bin" \
     --user-data-dir="$GADOR_DATA_DIR" \
     --class=gador \
+    "${IPV6_OPT_FLAGS[@]}" \
     "${EXT_FLAGS[@]}" \
     --hide-crash-restore-bubble \
     --no-first-run \
@@ -194,16 +255,26 @@ elif [ "${1:-}" = "--desktop" ]; then
     "$@"
 elif [ "${1:-}" = "--raw-desktop" ]; then
   shift
+  EXTRA_EXT=()
+  if ! has_load_extension "$@" && [ "${#MOD_EXT_FLAGS[@]}" -gt 0 ]; then
+    EXTRA_EXT=("${MOD_EXT_FLAGS[@]}")
+  fi
+  maybe_autostart_vpn
   if has_user_data_dir "$@"; then
-    exec "$ROOT/lib/gador-engine/gador-bin" --class=gador "$@"
+    exec "$ROOT/lib/gador-engine/gador-bin" --class=gador "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "$@"
   else
-    exec "$ROOT/lib/gador-engine/gador-bin" --user-data-dir="$GADOR_DATA_DIR" --class=gador "$@"
+    exec "$ROOT/lib/gador-engine/gador-bin" --user-data-dir="$GADOR_DATA_DIR" --class=gador "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "$@"
   fi
 else
+  EXTRA_EXT=()
+  if ! has_load_extension "$@" && [ "${#MOD_EXT_FLAGS[@]}" -gt 0 ]; then
+    EXTRA_EXT=("${MOD_EXT_FLAGS[@]}")
+  fi
+  maybe_autostart_vpn
   if has_user_data_dir "$@"; then
-    exec "$ROOT/lib/gador-engine/gador-bin" --class=gador "$@"
+    exec "$ROOT/lib/gador-engine/gador-bin" --class=gador "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "$@"
   else
-    exec "$ROOT/lib/gador-engine/gador-bin" --user-data-dir="$GADOR_DATA_DIR" --class=gador "$@"
+    exec "$ROOT/lib/gador-engine/gador-bin" --user-data-dir="$GADOR_DATA_DIR" --class=gador "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "$@"
   fi
 fi
 EOF

@@ -154,14 +154,31 @@ void TestP1IndependentVpnAndFailClosed() {
 
   auto statuses = state.GetTunnelStatuses("browser");
   assert(statuses.size() == 1);
+  assert(statuses[0].ipv6_policy == "disable");
   assert(KernelState::ComputeEffectiveProxyRule(statuses[0]) == "PROXY 0.0.0.0:0");
 
   // Private space with its own healthy tunnel stays operational.
   assert(state.CheckNetworkAllowedForSpace(priv).ok);
 
+  // Verify on-demand IPv6 policy opt-in and strict validation.
+  TunnelPolicy v6_opt_in;
+  v6_opt_in.scope = "space:" + priv;
+  v6_opt_in.mode = RouteMode::kStrictTunnel;
+  v6_opt_in.endpoint = "socks5://127.0.0.1:10809";
+  v6_opt_in.ipv6_policy = "auto";
+  v6_opt_in.fail_closed = true;
+  TunnelPolicy v6_eff;
+  assert(state.SetTunnelPolicy(v6_opt_in, &v6_eff).ok);
+  assert(v6_eff.ipv6_policy == "auto");
+
+  TunnelPolicy v6_bad = v6_opt_in;
+  v6_bad.ipv6_policy = "invalid_v6";
+  auto bad_v6_res = state.SetTunnelPolicy(v6_bad);
+  assert(!bad_v6_res.ok && bad_v6_res.error_code == "ERR_INVALID_PARAMS");
+
   assert(state.SetTunnelHealth("browser", true).ok);
   assert(state.CheckNetworkAllowedForSpace(shared).ok);
-  std::cout << "[PASS] C++20 P1 independent VPN + Fail-Closed Kill-Switch invariants\n";
+  std::cout << "[PASS] C++20 P1 independent VPN + IPv6 optimization + Fail-Closed Kill-Switch invariants\n";
 }
 
 void TestPosixUds0600AndPeerCred() {

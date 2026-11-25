@@ -366,6 +366,16 @@ OpStatus KernelState::SetTunnelPolicy(TunnelPolicy policy,
   if (policy.webrtc_policy.empty()) {
     policy.webrtc_policy = "disable_non_proxied_udp";
   }
+  if (policy.ipv6_policy.empty()) {
+    policy.ipv6_policy = "disable";
+  }
+  if (policy.ipv6_policy != "disable" &&
+      policy.ipv6_policy != "prefer_ipv4" &&
+      policy.ipv6_policy != "auto") {
+    return OpStatus::Error(
+        "ERR_INVALID_PARAMS",
+        "Invalid ipv6Policy (expected disable, prefer_ipv4, or auto)");
+  }
   policy.tunnel_healthy = true;
   routes_[policy.scope] = policy;
   if (out_effective) {

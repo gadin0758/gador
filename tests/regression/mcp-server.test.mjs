@@ -50,9 +50,9 @@ async function startCppDaemon(socketPath) {
   };
 }
 
-function createMcpStdioHarness(socketPath) {
+function createMcpStdioHarness(socketPath, extraEnv = {}) {
   const proc = spawn(process.execPath, [MCP_ENTRY], {
-    env: { ...process.env, AGENT_KERNEL_SOCKET: socketPath },
+    env: { ...process.env, AGENT_KERNEL_SOCKET: socketPath, ...extraEnv },
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -255,4 +255,101 @@ test("MCP Server E2E Gate: stdio MCP <-> real C++20 POSIX UDS kernel daemon (Too
     ).contents[0].text
   );
   assert.ok(netResource.routes.some((r) => r.scope === `space:${priv.spaceId}`));
+});
+
+test("MCP Server Auto-Reconnect Gate: survives kernel restart and stale socket without losing stdio channel", async (t) => {
+  assert.ok(
+    fs.existsSync(DAEMON_BIN),
+    `Missing compiled C++ daemon at ${DAEMON_BIN}; run 'npm run test:cpp' first`
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gador-mcp-reconnect-"));
+  const socketPath = path.join(tmpDir, "ctl.sock");
+  let daemon = await startCppDaemon(socketPath);
+  const mcp = createMcpStdioHarness(socketPath, { GADOR_MCP_NO_AUTOBOOT: "1" });
+
+  t.after(async () => {
+    await mcp.close();
+    if (daemon) await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1. Initial connection works
+  const init = await mcp.request("initialize", {
+    protocolVersion: "2024-11-05",
+    clientInfo: { name: "reconnect-test", version: "1.0.0" },
+    capabilities: {},
+  });
+  assert.equal(init.serverInfo.name, "gador-mcp");
+
+  const caps1 = await mcp.request("tools/call", {
+    name: "browser_capabilities",
+    arguments: {},
+  });
+  assert.equal(caps1.isError, false);
+  assert.equal(JSON.parse(caps1.content[0].text).protocolVersion, "0.1.0");
+
+  // 2. Kill kernel #1 completely (simulating gador close/crash/restart)
+  await daemon.stop();
+  daemon = null;
+  // Give MCP stdio socket a beat to observe EOF
+  await new Promise((r) => setTimeout(r, 100));
+
+  // 3. Start brand-new kernel #2 on the same UDS path
+  daemon = await startCppDaemon(socketPath);
+
+  // 4. Same persistent MCP stdio channel MUST auto-reconnect with zero error
+  const caps2 = await mcp.request("tools/call", {
+    name: "browser_capabilities",
+    arguments: {},
+  });
+  assert.equal(caps2.isError, false);
+  assert.equal(JSON.parse(caps2.content[0].text).protocolVersion, "0.1.0");
+
+  const sp = await mcp.request("tools/call", {
+    name: "space_create",
+    arguments: { name: "post-restart", authMode: "shared" },
+  });
+  assert.equal(sp.isError, false);
+  const spData = JSON.parse(sp.content[0].text);
+  assert.equal(spData.spaceId, "sp_1", "Fresh kernel after restart should issue fresh spaceId");
+
+  const pg = await mcp.request("tools/call", {
+    name: "page_open",
+    arguments: { spaceId: spData.spaceId, url: "https://example.com" },
+  });
+  assert.equal(pg.isError, false);
+  assert.equal(JSON.parse(pg.content[0].text).pageId, "pg_1");
+});
+
+test("MCP Server Deferred Connect Gate: initialize succeeds before kernel starts, then connects on demand", async (t) => {
+  assert.ok(fs.existsSync(DAEMON_BIN), `Missing compiled C++ daemon at ${DAEMON_BIN}`);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gador-mcp-deferred-"));
+  const socketPath = path.join(tmpDir, "ctl.sock");
+  let daemon = null;
+
+  // Launch MCP BEFORE kernel socket exists
+  const mcp = createMcpStdioHarness(socketPath, { GADOR_MCP_NO_AUTOBOOT: "1" });
+  t.after(async () => {
+    await mcp.close();
+    if (daemon) await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // Handshake must succeed immediately even while kernel is offline
+  const init = await mcp.request("initialize", {
+    protocolVersion: "2024-11-05",
+    clientInfo: { name: "deferred-test", version: "1.0.0" },
+    capabilities: {},
+  });
+  assert.equal(init.serverInfo.name, "gador-mcp");
+
+  // Start kernel afterwards -> first tool call transparently connects
+  daemon = await startCppDaemon(socketPath);
+  const caps = await mcp.request("tools/call", {
+    name: "browser_capabilities",
+    arguments: {},
+  });
+  assert.equal(caps.isError, false);
+  assert.equal(JSON.parse(caps.content[0].text).protocolVersion, "0.1.0");
 });

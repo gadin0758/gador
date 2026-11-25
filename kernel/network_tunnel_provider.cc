@@ -7,7 +7,9 @@
 #include "chrome/common/pref_names.h"
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/browser_context.h"
+#include "content/public/browser/network_service_instance.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
+#include "services/network/public/mojom/network_service.mojom.h"
 
 namespace agent_kernel {
 
@@ -50,9 +52,25 @@ NetworkTunnelProvider::NetworkTunnelProvider() {
   default_status.config.scope = "browser";
   default_status.config.mode = RouteMode::kDirectOnly;
   default_status.config.webrtc_policy = "disable_non_proxied_udp";
+  default_status.config.ipv6_policy = "disable";
   default_status.os_proxy_disabled = true;
   default_status.tunnel_healthy = true;
   routes_.emplace("browser", std::move(default_status));
+}
+
+// static
+bool NetworkTunnelProvider::IsValidIPv6Policy(const std::string& policy) {
+  return policy == "disable" || policy == "prefer_ipv4" || policy == "auto";
+}
+
+void NetworkTunnelProvider::ApplyIPv6PolicyToNetworkService(
+    const std::string& ipv6_policy) const {
+  if (auto* network_service = content::GetNetworkService()) {
+    // Only force IPv6 reachability override when explicitly opted into "auto".
+    // Default "disable" (and "prefer_ipv4") prevents forced AAAA probing and
+    // dual-stack stalls/leaks when IPv6 is not needed.
+    network_service->SetIPv6ReachabilityOverride(ipv6_policy == "auto");
+  }
 }
 
 NetworkTunnelProvider::~NetworkTunnelProvider() {
@@ -68,7 +86,7 @@ void NetworkTunnelProvider::ApplyToNetworkContextParams(
     return;
   }
 
-  // Enforce WebRTC leak prevention on the profile prefs.
+  // Enforce WebRTC IPv4/IPv6 leak prevention on the profile prefs.
   if (Profile* profile = Profile::FromBrowserContext(browser_context)) {
     if (PrefService* prefs = profile->GetPrefs()) {
       prefs->SetString(prefs::kWebRTCIPHandlingPolicy,
@@ -92,6 +110,8 @@ void NetworkTunnelProvider::ApplyToNetworkContextParams(
   if (it == routes_.end()) {
     return;
   }
+
+  ApplyIPv6PolicyToNetworkService(it->second.config.ipv6_policy);
 
   // Detach OS SystemProxyConfigService and bind our own ProxyConfigClient so
   // host OS proxy toggles / network switches can never override this browser.
@@ -117,6 +137,12 @@ bool NetworkTunnelProvider::SetTunnel(const TunnelConfig& config) {
   if (status.config.webrtc_policy.empty()) {
     status.config.webrtc_policy = "disable_non_proxied_udp";
   }
+  if (status.config.ipv6_policy.empty()) {
+    status.config.ipv6_policy = "disable";
+  }
+  if (!IsValidIPv6Policy(status.config.ipv6_policy)) {
+    return false;
+  }
   status.os_proxy_disabled = true;
   status.tunnel_healthy = true;
 
@@ -125,6 +151,9 @@ bool NetworkTunnelProvider::SetTunnel(const TunnelConfig& config) {
   status.config.scope = scope;
   routes_[scope] = status;
 
+  if (scope == "browser") {
+    ApplyIPv6PolicyToNetworkService(status.config.ipv6_policy);
+  }
   PushProxyConfigIfBound(scope, status);
   return true;
 }
@@ -211,9 +240,11 @@ net::ProxyConfig NetworkTunnelProvider::BuildEffectiveProxyConfig(
   }
   if (status.config.mode == RouteMode::kStrictTunnel &&
       status.config.fail_closed && !status.tunnel_healthy) {
-    // Fail-Closed Kill-Switch: route into non-routable blackhole proxy so
-    // requests fail immediately rather than falling back to host OS direct net.
+    // Fail-Closed Kill-Switch: route all IPv4 & IPv6 traffic into a
+    // non-routable blackhole proxy with empty bypass rules so traffic fails
+    // immediately rather than falling back to host OS direct networking.
     config.proxy_rules().ParseFromString("PROXY 0.0.0.0:0");
+    config.proxy_rules().bypass_rules.Clear();
     return config;
   }
   if (status.config.endpoint.has_value() && !status.config.endpoint->empty()) {

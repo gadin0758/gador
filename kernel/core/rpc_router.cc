@@ -332,6 +332,7 @@ std::string SerializeTunnel(const TunnelPolicy& t) {
       << ",\"mode\":" << EscapeJson(RouteModeToString(t.mode))
       << ",\"osProxyDisabled\":" << (t.os_proxy_disabled ? "true" : "false")
       << ",\"webrtcPolicy\":" << EscapeJson(t.webrtc_policy)
+      << ",\"ipv6Policy\":" << EscapeJson(t.ipv6_policy)
       << ",\"failClosed\":" << (t.fail_closed ? "true" : "false")
       << ",\"tunnelHealthy\":" << (t.tunnel_healthy ? "true" : "false")
       << "}";
@@ -476,7 +477,7 @@ std::string RpcRouter::HandleRequestJson(const std::string& request_json) {
           << ",\"windowShownByDefault\":" << (is_daemon ? "false" : "true")
           << ",\"features\":[\"dual-mode-auth\",\"detached-agent-space\","
           << "\"hot-view-mount\",\"non-blocking-dialogs\","
-          << "\"independent-vpn-tunnel\",\"webmcp-ready\",\"windowless-daemon\",\"credential-payment-guard\"],"
+          << "\"independent-vpn-tunnel\",\"ipv6-optimization\",\"webmcp-ready\",\"windowless-daemon\",\"credential-payment-guard\"],"
           << "\"authModes\":[\"shared\",\"private\"],"
           << "\"networkPolicies\":[\"strict_tunnel\",\"direct_only\",\"custom\"]}";
       reply = MakeOkReply(id, oss.str());
@@ -737,6 +738,9 @@ std::string RpcRouter::HandleRequestJson(const std::string& request_json) {
         }
         if (const auto* wp = params.Get("webrtcPolicy"); wp && wp->IsString()) {
           pol.webrtc_policy = wp->AsString();
+        }
+        if (const auto* v6 = params.Get("ipv6Policy"); v6 && v6->IsString()) {
+          pol.ipv6_policy = v6->AsString();
         }
         pol.fail_closed = params.Get("failClosed")
                               ? params.Get("failClosed")->AsBool(true)

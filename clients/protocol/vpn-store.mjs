@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 
 const ALLOWED_MODES = new Set(["strict_tunnel", "direct_only", "custom"]);
+const ALLOWED_IPV6_POLICIES = new Set(["disable", "prefer_ipv4", "auto"]);
+const ALLOWED_SIDECAR_ENGINES = new Set(["mihomo", "clash-meta"]);
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const SAFE_BACKUP_RE = /^vpn-backup-[a-zA-Z0-9_-]{4,80}$/;
 
@@ -99,6 +101,54 @@ function sanitizeVpnProfile(input, actor = "user") {
     ? input.bypassList.map((s) => String(s).trim()).filter(Boolean).slice(0, 64)
     : [];
   const failClosed = input.failClosed === undefined ? true : Boolean(input.failClosed);
+  const autoApply = Boolean(input.autoApply);
+  const ipv6Policy = String(input.ipv6Policy || "disable").trim() || "disable";
+  if (!ALLOWED_IPV6_POLICIES.has(ipv6Policy)) {
+    const err = new Error(
+      `Invalid ipv6Policy: ${ipv6Policy} (expected disable, prefer_ipv4, or auto)`
+    );
+    err.code = "ERR_INVALID_PARAMS";
+    throw err;
+  }
+  let sidecar = undefined;
+  if (input.sidecar && typeof input.sidecar === "object") {
+    const engine = String(input.sidecar.engine || "mihomo").trim();
+    const sidecarId = String(input.sidecar.id || id).trim();
+    const port = Number(input.sidecar.port);
+    const controllerPort =
+      input.sidecar.controllerPort !== undefined && input.sidecar.controllerPort !== null
+        ? Number(input.sidecar.controllerPort)
+        : undefined;
+    if (!ALLOWED_SIDECAR_ENGINES.has(engine)) {
+      const err = new Error(`Unsupported sidecar engine: ${engine}`);
+      err.code = "ERR_INVALID_PARAMS";
+      throw err;
+    }
+    if (!SAFE_ID_RE.test(sidecarId)) {
+      const err = new Error(`Invalid sidecar id: ${sidecarId}`);
+      err.code = "ERR_INVALID_PARAMS";
+      throw err;
+    }
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      const err = new Error(`Invalid sidecar loopback port: ${input.sidecar.port}`);
+      err.code = "ERR_INVALID_PARAMS";
+      throw err;
+    }
+    if (
+      controllerPort !== undefined &&
+      (!Number.isInteger(controllerPort) || controllerPort < 1024 || controllerPort > 65535)
+    ) {
+      const err = new Error(`Invalid sidecar controller port: ${input.sidecar.controllerPort}`);
+      err.code = "ERR_INVALID_PARAMS";
+      throw err;
+    }
+    sidecar = {
+      engine,
+      id: sidecarId,
+      port,
+      ...(controllerPort !== undefined ? { controllerPort } : {}),
+    };
+  }
   const note = String(input.note || "").trim().slice(0, 200);
 
   return {
@@ -110,7 +160,10 @@ function sanitizeVpnProfile(input, actor = "user") {
     dohServer,
     bypassList,
     webrtcPolicy: "disable_non_proxied_udp",
+    ipv6Policy,
     failClosed,
+    autoApply,
+    ...(sidecar ? { sidecar } : {}),
     note,
     updatedAt: new Date().toISOString(),
     updatedBy: actor === "ai" ? "ai" : "user",

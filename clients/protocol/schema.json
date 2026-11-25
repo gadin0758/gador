@@ -27,6 +27,7 @@
     "AuthMode": ["shared", "private"],
     "ControlState": ["AGENT_RUNNING", "USER_OBSERVING", "USER_ACTIVE"],
     "RouteMode": ["strict_tunnel", "direct_only", "custom"],
+    "IPv6Policy": ["disable", "prefer_ipv4", "auto"],
     "DialogType": ["alert", "confirm", "prompt", "beforeunload"],
     "RuntimeMode": ["desktop", "daemon"]
   },
@@ -140,7 +141,7 @@
       "result": "object"
     },
     "network.setTunnel": {
-      "description": "Bind an independent VPN/tunnel endpoint or managed sidecar, completely overriding OS proxy settings.",
+      "description": "Bind an independent VPN/tunnel endpoint or managed sidecar, completely overriding OS proxy settings and enforcing IPv6 optimization policy.",
       "params": {
         "scope": "string (browser | space:<spaceId>)",
         "mode": "RouteMode",
@@ -148,6 +149,7 @@
         "dohServer": "string?",
         "bypassList": "string[]?",
         "webrtcPolicy": "string? (default: disable_non_proxied_udp)",
+        "ipv6Policy": "IPv6Policy? (default: disable)",
         "failClosed": "boolean"
       },
       "result": {
@@ -155,6 +157,7 @@
         "mode": "RouteMode",
         "osProxyDisabled": "boolean",
         "webrtcPolicy": "string",
+        "ipv6Policy": "IPv6Policy",
         "failClosed": "boolean",
         "tunnelHealthy": "boolean"
       }

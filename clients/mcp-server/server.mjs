@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { getModulesState } from "../../modules/registry.mjs";
 import { AgentKernelClient } from "../protocol/index.mjs";
+import { getMediaWatchState } from "../protocol/media-watch-store.mjs";
 import { getPrivacyShieldState } from "../protocol/privacy-shield-store.mjs";
 import { getVpnStoreState } from "../protocol/vpn-store.mjs";
 import { executeSitePlugin, loadSitePlugins } from "./site-plugins.mjs";
@@ -55,6 +56,15 @@ const MCP_PROMPTS = [
       { name: "pageId", description: "Agent-owned pageId to audit", required: true },
     ],
   },
+  {
+    name: "watch_video_stream",
+    description:
+      "Guide the Agent to watch a native or software-rendered video stream using either stable (clear 2x2 grid) or economy (3x3 token-saving grid + subtitle-first) mode.",
+    arguments: [
+      { name: "pageId", description: "Agent-owned pageId playing the video", required: true },
+      { name: "mode", description: "stable or economy", required: false },
+    ],
+  },
 ];
 
 export class GadorMcpServer {
@@ -62,8 +72,24 @@ export class GadorMcpServer {
   #sitePlugins;
   #toolMap = new Map();
 
-  constructor({ socketPath, pluginsDir = SITE_PLUGINS_DIR } = {}) {
-    this.#client = new AgentKernelClient({ socketPath });
+  constructor({
+    socketPath,
+    pluginsDir = SITE_PLUGINS_DIR,
+    autoReconnect = true,
+    beforeReconnect = null,
+  } = {}) {
+    this.#client = new AgentKernelClient({
+      socketPath,
+      autoReconnect,
+      beforeReconnect,
+    });
+    // Never let an unhandled EventEmitter 'error' crash the stdio MCP server
+    // when the browser kernel restarts or drops a malformed partial frame.
+    this.#client.on("error", (err) => {
+      process.stderr.write(
+        `[gador-mcp] Kernel UDS transport error: ${err?.message || err}\n`
+      );
+    });
     this.#sitePlugins = loadSitePlugins(pluginsDir);
 
     for (const tool of CORE_MCP_TOOLS) {
@@ -174,10 +200,13 @@ export class GadorMcpServer {
             payload = await this.#executeSitePlugin(entry.def, args);
           }
           if (payload && payload.__mcpImage && payload.data) {
+            const metaText = payload.summary
+              ? JSON.stringify(payload.summary, null, 2)
+              : JSON.stringify({ pageId: payload.pageId, captured: true });
             return {
               content: [
                 { type: "image", data: payload.data, mimeType: payload.mimeType || "image/png" },
-                { type: "text", text: JSON.stringify({ pageId: payload.pageId, captured: true }) },
+                { type: "text", text: metaText },
               ],
               isError: false,
             };
@@ -248,9 +277,15 @@ export class GadorMcpServer {
               mimeType: "application/json",
             },
             {
+              uri: "gador://media-watch",
+              name: "Dual-Mode Video Stream Perception Policy",
+              description: "Current media-watch preset (stable/economy), grid packing, and frame-diff dedup thresholds.",
+              mimeType: "application/json",
+            },
+            {
               uri: "gador://modules",
               name: "Optional Pluggable Modules Registry",
-              description: "Installation and integration status of optional Gador modules (vpn, privacy-shield).",
+              description: "Installation and integration status of optional Gador modules (vpn, privacy-shield, media-watch).",
               mimeType: "application/json",
             },
           ],
@@ -295,6 +330,12 @@ export class GadorMcpServer {
         }
         if (uri === "gador://privacy-shield") {
           const data = getPrivacyShieldState();
+          return {
+            contents: [{ uri, mimeType: "application/json", text: JSON.stringify(data, null, 2) }],
+          };
+        }
+        if (uri === "gador://media-watch") {
+          const data = getMediaWatchState();
           return {
             contents: [{ uri, mimeType: "application/json", text: JSON.stringify(data, null, 2) }],
           };
@@ -367,6 +408,21 @@ export class GadorMcpServer {
                 content: {
                   type: "text",
                   text: `1) Call privacy_shield_get to read the active preset. 2) Call privacy_audit_page on pageId='${args.pageId || ""}' to collect navigator/GPC/Canvas/WebGL/Audio/viewport signals. 3) If debugging site compatibility, switch via privacy_shield_set (off/standard/strict), reload the page, and re-audit. Never bypass CAPTCHAs or access controls; call takeover_request when human verification appears.`,
+                },
+              },
+            ],
+          };
+        }
+        if (name === "watch_video_stream") {
+          const mode = args.mode === "economy" ? "economy" : "stable";
+          return {
+            description: "Dual-mode video stream digest workflow (stable vs economy)",
+            messages: [
+              {
+                role: "user",
+                content: {
+                  type: "text",
+                  text: `1) Call media_inspect on pageId='${args.pageId || ""}' to detect native <video> vs software-rendered (WASM/Canvas/WebGL) player and available subtitles/danmaku. 2) Call media_watch_digest with mode='${mode}' (use 'stable' for clear 2x2 Viz-clip frames on charts/code/software-rendered players; use 'economy' for 3x3 compact grid + strict frame-diff dedup to minimize Tokens). 3) Use media_control to play/pause/seek/rate as needed.`,
                 },
               },
             ],

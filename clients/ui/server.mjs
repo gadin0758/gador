@@ -9,6 +9,10 @@ import { fileURLToPath } from "node:url";
 import { CORE_MCP_TOOLS } from "../mcp-server/tools.mjs";
 import { AgentKernelClient } from "../protocol/index.mjs";
 import {
+  getMediaWatchState,
+  updateMediaWatch,
+} from "../protocol/media-watch-store.mjs";
+import {
   getPrivacyShieldState,
   updatePrivacyShield,
 } from "../protocol/privacy-shield-store.mjs";
@@ -1023,6 +1027,48 @@ export async function startGadorUiServer({
         try {
           const actor = body.actor === "ai" ? "ai" : "user";
           const nextState = updatePrivacyShield(body, { actor });
+          sendJson(res, 200, {
+            ok: true,
+            moduleInstalled: true,
+            moduleEnabled: true,
+            ...nextState,
+          });
+        } catch (err) {
+          sendJson(res, err.code === "ERR_INVALID_PARAMS" ? 400 : 500, {
+            ok: false,
+            code: err.code || "ERR_INTERNAL",
+            error: err.message,
+          });
+        }
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/media-watch") {
+        const moduleInstalled = isModuleInstalled("media-watch");
+        const moduleEnabled = isModuleEnabled("media-watch");
+        sendJson(res, 200, {
+          ok: true,
+          moduleInstalled,
+          moduleEnabled,
+          ...getMediaWatchState(),
+        });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/media-watch") {
+        if (!isModuleEnabled("media-watch")) {
+          sendJson(res, 409, {
+            ok: false,
+            code: "ERR_MODULE_NOT_INSTALLED",
+            error:
+              'Module "media-watch" is not installed or enabled. Install it via "gador-mod install media-watch" or Gador Settings.',
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        try {
+          const actor = body.actor === "ai" ? "ai" : "user";
+          const nextState = updateMediaWatch(body, { actor });
           sendJson(res, 200, {
             ok: true,
             moduleInstalled: true,

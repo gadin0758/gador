@@ -56,8 +56,8 @@ description: Control the gador Chromium kernel over its 0600 Unix Domain Socket 
 ## 5. 独立 VPN 与防系统网络干扰（仅限 VPN 开放 AI 修改 + 修改前强制备份）
 
 当任务需要受控网络出口、避免宿主机代理/系统网络波动影响时，使用：
-- `network.setTunnel`：支持 `mode` 为 `"strict_tunnel"`、`"direct_only"`、`"custom"`；内核会自动禁用 OS 系统代理同步，并强制 WebRTC 策略 `disable_non_proxied_udp`。
-- `network.getStatus`：查询当前 `browser` 全局或 `space:<spaceId>` 隧道健康状态。
+- `network.setTunnel`：支持 `mode` 为 `"strict_tunnel"`、`"direct_only"`、`"custom"`；内核会自动禁用 OS 系统代理同步，并强制 WebRTC 策略 `disable_non_proxied_udp`。同时支持 IPv6 优化策略 `ipv6Policy`（默认 `"disable"` 正常情况不开启 IPv6，避免半残 IPv6 卡顿与旁路泄漏；有需要时可按需切为 `"prefer_ipv4"` 或 `"auto"` 开启完整 IPv6 解析）。
+- `network.getStatus`：查询当前 `browser` 全局或 `space:<spaceId>` 隧道健康状态与 `ipv6Policy`。
 
 **VPN 开放接口与强制备份规则（极其重要）：**
 - **独立模块安装前提与安全验证**：VPN 档案管理面板、宿主机代理跟随与 `vpn_*` 档案工具封装在独立可选模块 `vpn`（`modules/vpn/`）中，需由人类用户通过 Ed25519 签名校验 + 人工验证确认（`gador-mod install vpn` 或 `Gador 设置`）后单独安装整合；AI 无权静默安装/卸载模块，仅可通过只读 `module_list` / `gador://modules` 查询状态（普通浏览器扩展不受此限制；内核底层 `network.setTunnel` / `network.getStatus` 原语始终可用）；
@@ -100,7 +100,19 @@ Gador 将 **隐私与指纹防护** 设计为独立可插拔模块 `privacy-shie
 2. **最小变更与复原**：若怀疑某项指纹扰动（如 `clientRectsJitter` 或 `webglFarbling`）影响目标站点绘图/布局，可临时通过 `privacy_shield_set` 切至 `"standard"` 或关闭单项并刷新页面复测，调试结束后恢复用户原档位；
 3. **严格安全边界**：本接口仅用于合法的浏览器隐私防追踪、最小化指纹暴露与站点兼容性调试；**严禁**用于绕过 CAPTCHA、人机挑战、2FA 或访问控制——遇到验证码或人机验证时必须立即调用 `takeover.request` 交由人类完成。
 
-## 7. 标准错误码速查
+## 7. 双模视频流感知模块（独立可选模块 `media-watch`）
+
+针对原生 `<video>` 与**软件渲染（WASM / Canvas 2D / WebGL）**播放器（如 B 站视频与直播流），Gador 提供独立可插拔模块 `media-watch`（`modules/media-watch/`，配置持久化于 `~/.config/gador/media-watch.json`），通过 `gador-mod install media-watch` 安装启用，内置两种模式：
+
+| 模式 (`mode`) | 策略与参数 | 适用场景 |
+| :--- | :--- | :--- |
+| `"stable"`（稳定好用，默认） | Chromium Viz 合成层裁切（`clip`，无视 WebGL `preserveDrawingBuffer` 与跨域画布，零黑屏）、温和帧差去重（阈值 `6`）、`2×2` 高清带时间戳宫格（`1280×720`，质量 `72`）+ 字幕/弹幕 | 代码演示、PPT、图表、软件渲染播放器、高清晰度稳定观看 |
+| `"economy"`（省 Token） | Viz 合成层裁切 + 激进本地帧差去重（阈值 `14`，静止画面 0 Token 丢弃）+ `3×3` 紧凑宫格（`960×540`，质量 `52`，1 张图抵 9 帧）+ 字幕/弹幕优先 | 长视频速览、挂机盯直播、批量刷多条视频总结 |
+
+- **MCP 工具 / 资源 / Prompt**：`media_watch_get`、`media_watch_set`、`media_inspect`、`media_watch_digest`、`media_control`；资源 `gador://media-watch`；Prompt `watch_video_stream`。
+- **CLI 与 HTTP**：`gador-ctl media get|set|inspect|digest|control`；`GET/POST http://127.0.0.1:43118/api/media-watch`。
+
+## 8. 标准错误码速查
 
 - `ERR_INVALID_PARAMS`：参数非法（如对 `shared` 空间设置独立隧道）
 - `ERR_METHOD_NOT_FOUND`：方法不存在
