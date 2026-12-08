@@ -25,7 +25,17 @@ Gador 是基于 **Chromium 158** 洁净室内核构建的 Linux 优先 AI-Agent 
 
 ## 2. 安装与目录布局
 
-### 2.1 本机安装
+### 2.1 预编译发行包安装（推荐，Linux x86_64）
+
+从 GitHub Releases 下载最新版本（如 `v0.1.1`）的 `gador-v0.1.1-linux-x86_64.tar.xz` 与 `SHA256SUMS.txt`：
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+tar -xJf gador-v0.1.1-linux-x86_64.tar.xz
+cd gador-v0.1.1-linux-x86_64 && ./install.sh
+```
+
+### 2.2 源码仓库增量打包与本机安装
 
 ```bash
 # 在仓库根目录执行增量打包与本机安装
@@ -61,6 +71,10 @@ gador
 
 # 3. 单独启动控制面 HTTP 桥接服务（默认 127.0.0.1:43118）
 gador-ui
+
+# 4. Wayland / 输入法覆盖参数（默认已自动识别 WAYLAND_DISPLAY 并启用 text-input-v3）
+gador --desktop --ozone-platform=x11      # 强制回退 XWayland/X11（自动对齐 GTK_IM_MODULE=fcitx）
+gador --desktop --disable-wayland-ime     # 保持 Wayland 但禁用 text-input-v3
 ```
 
 ### 3.2 原生界面与菜单功能
@@ -149,4 +163,6 @@ gador-ctl takeover release sp_1
 1. **升级或加入新模块后未看到变化**：请完全关闭所有旧的 `gador` 桌面窗口后再重新运行 `gador --desktop`（`install-local.sh` 会自动重启旧的 `gador-ui` 桥接进程，但已运行的 Chromium 进程需要重启以加载新挂载的模块扩展）。
 2. **修改某模块自定义设置返回 `ERR_MODULE_NOT_INSTALLED`**：说明对应模块尚未加入或当前处于停用状态；只有当对应模块安装并启用后，系统才会开放该模块的自定义设置权限。
 3. **无窗口守护模式报 Wayland 图形错误**：在纯无头 CI/SSH 环境下启动守护进程请加 `--ozone-platform=headless --no-sandbox --disable-gpu`。
-4. **隧道断开后网页全部无法访问**：检查当前是否处于 `strict_tunnel` + `failClosed: true` 模式；这是防 IP 泄漏的主动 Kill-Switch 保护，可通过 `gador-ctl network set --mode direct_only` 恢复直连。
+4. **Wayland（如 Niri / wlroots）下中文输入法无法上屏**：`v0.1.1+` 已内置 `text-input-v3` 死锁修复补丁并由启动器自动注入 `--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3`；请确认已完全退出旧版进程后再重新启动 `gador --desktop`，并确保 Fcitx5 正在运行。
+5. **重 DOM / 视频站点（如 Bilibili）长时间等待后渲染进程 `SIGSEGV`**：该问题由旧版开启 `dcheck_always_on = true` 触发 `EXPENSIVE_DCHECKS` 引起，`v0.1.1+` 已关闭全局 `DCHECK` 并启用 VA-API/HEVC 硬解；升级后请重启浏览器使新引擎生效。
+6. **隧道断开后网页全部无法访问**：检查当前是否处于 `strict_tunnel` + `failClosed: true` 模式；这是防 IP 泄漏的主动 Kill-Switch 保护，可通过 `gador-ctl network set --mode direct_only` 恢复直连。

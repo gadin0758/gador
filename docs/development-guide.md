@@ -76,14 +76,20 @@
 
 ## 5. 构建、打包与迭代工作流
 
+> **发布构建红线**：`out/AgentDev/args.gn` 必须保持 `dcheck_always_on = false`（与 `scripts/build-chromium.sh` 一致）及 `enable_platform_hevc = true`。`scripts/package-gador.sh` 在打包前会自动校验 `obj/base/base.ninja`，若检测到 `-DDCHECK_ALWAYS_ON=1` 将直接拒绝打包（仅调试时可显式传入 `GADOR_ALLOW_DCHECK=1` 覆盖）。
+
 ```bash
-# 1. 仅修改 JS/MJS/扩展/模块/文档时：零 C++ 编译，秒级打包安装
+# 1. 仅修改 JS/MJS/扩展/模块/文档时：零 C++ 编译，秒级增量打包安装
 npm run install:local
 
 # 2. 修改了 Chromium C++ 源码（sources/chromium-158.0.8127.36/）时：增量编译再安装
 ninja -C sources/chromium-158.0.8127.36/out/AgentDev chrome && npm run install:local
 
-# 3. 单独检查 JS 语法
+# 3. 增量生成 Linux 发行压缩包（自动排除 modules/vpn 与 modules/privacy-shield）
+bash scripts/package-gador.sh
+GADOR_VERSION=v0.1.1 bash scripts/package-linux-release.sh
+
+# 4. 单独检查 JS 语法
 node --check modules/registry.mjs modules/cli.mjs clients/ui/server.mjs
 ```
 
@@ -108,6 +114,7 @@ AGENT_KERNEL_SOCKET=/tmp/gador-gate.sock npm run test:gate
 - **高危指标 A（P0）**：UDS `0600` 权限、非零视口与后台不降频、50 次连续热挂载/卸载零崩溃、`shared`/`private` 双态隔离与 `ERR_TARGET_OUT_OF_SCOPE`、弹窗 100% 收编、非阻塞 JS 对话框跨连接存活、`USER_ACTIVE` 立即冻结与恢复、密码/支付硬隔离。
 - **高危指标 B（P1）**：`osProxyDisabled == true`、`disable_non_proxied_udp`、`strict_tunnel` + `failClosed` 断网阻断（`ERR_TUNNEL_DISCONNECTED_FAIL_CLOSED`）、`shared` 统一出口与 `private` 独立出口。
 - **模块解耦与验证门禁（仅限 `vpn` 与 `privacy-shield` 两个独立模块，不影响常规浏览器扩展）**：默认未安装状态下可选模块门禁生效；未经验证直接安装返回 `403 ERR_INSTALL_VERIFICATION_REQUIRED`；Ed25519 签名与全文件 SHA-256 校验通过后须完成一次性确认码（及可选安装密码）方可安装；修改 `modules/vpn/` 或 `modules/privacy-shield/` 内任何文件后，**必须使用 `gador-mod sign` 重新签名并通过 `gador-mod verify`**；磁盘文件被篡改时 `doctor` 立即告警且拒绝挂载扩展。
+- **Wayland IME / 稳定性与 VA-API 链接门禁**：`tests/regression/wayland-ime-and-stability.test.mjs`（校验 Wayland IME 启动参数、`patches/0008` 与 `patches/0009`、`dcheck_always_on = false` 与打包拦截守卫）及 `tests/regression/vaapi-component-linkage.test.mjs`（校验 `libva_stubs` 无跨 `.so` 重复链接）必须全部 PASS。
 - **UI 视觉自检**：凡改动 `chrome://settings` 或原生窗口界面，必须对真实已安装浏览器截图并人工/视觉核查排版、对齐、无重叠、无 Chromium 残留文案后再交付。
 
 ---

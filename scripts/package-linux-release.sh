@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${1:-$REPO_ROOT/dist/gador}"
 RELEASE_DIR="${2:-$REPO_ROOT/dist/release}"
-VERSION="${GADOR_VERSION:-v0.1.0}"
+VERSION="${GADOR_VERSION:-v0.1.1}"
 ARCH="$(uname -m)"
 BUNDLE_NAME="gador-${VERSION}-linux-${ARCH}"
 STAGE_DIR="$RELEASE_DIR/$BUNDLE_NAME"
