@@ -1,6 +1,6 @@
 --- a/cc/trees/presentation_time_callback_buffer.cc
 +++ b/cc/trees/presentation_time_callback_buffer.cc
-@@ -131,6 +131,12 @@ PresentationTimeCallbackBuffer::GetOrMakeRegistration(uint32_t frame_token) {
+@@ -131,6 +131,12 @@
    // entry to the queue.
    if (frame_token_infos_.empty() ||
        frame_token > frame_token_infos_.back().token) {
@@ -13,3 +13,19 @@
      frame_token_infos_.emplace_back(frame_token);
      DCHECK_LE(frame_token_infos_.size(), kMaxBufferSize);
    }
+--- a/third_party/blink/renderer/platform/widget/compositing/layer_tree_view.cc
++++ b/third_party/blink/renderer/platform/widget/compositing/layer_tree_view.cc
+@@ -548,6 +548,13 @@
+   }
+   Vector<Callback> new_callbacks;
+   new_callbacks.push_back(std::move(callback));
++  // Under Wayland, occluded or background-workspace windows may stop receiving
++  // presentation feedback for >60 frames. Evict stale oldest registrations
++  // instead of tripping DCHECK_LE or growing unboundedly.
++  while (callbacks.size() >=
++         cc::PresentationTimeCallbackBuffer::kMaxBufferSize) {
++    callbacks.pop_front();
++  }
+   callbacks.emplace_back(frame_token, std::move(new_callbacks));
+   DCHECK_LE(callbacks.size(),
+             cc::PresentationTimeCallbackBuffer::kMaxBufferSize);

@@ -1,0 +1,119 @@
+--- a/ui/ozone/platform/wayland/host/zwp_text_input_v3.h
++++ b/ui/ozone/platform/wayland/host/zwp_text_input_v3.h
+@@ -164,8 +164,6 @@
+     uint32_t commit_count = 0;
+   };
+ 
+-  bool DoneSerialEqualsCommitCount();
+-
+   static ContentType GetContentType(TextInputType type,
+                                     uint32_t flags,
+                                     bool should_do_learning);
+@@ -223,6 +221,12 @@
+   // text-input-v3 state is reset by the compositor on each enable.
+   std::optional<SurroundingText> latest_surrounding_text_;
+   std::optional<gfx::Rect> latest_cursor_rect_;
++
++  // Tracks whether zwp_text_input_v3 is currently enabled so state requests are
++  // never committed prematurely while disabled and are flushed immediately
++  // while enabled without deadlocking on compositors (e.g. Niri/Smithay,
++  // wlroots) that do not echo `done` for every client `commit`.
++  bool enabled_ = false;
+ };
+ 
+ }  // namespace ui
+--- a/ui/ozone/platform/wayland/host/zwp_text_input_v3.cc
++++ b/ui/ozone/platform/wayland/host/zwp_text_input_v3.cc
+@@ -186,6 +186,7 @@
+ void ZwpTextInputV3Impl::Enable(ui::TextInputType type,
+                                 uint32_t flags,
+                                 bool should_do_learning) {
++  enabled_ = true;
+   // Pending state is reset on enable.
+   pending_ime_data_.Reset();
+   pending_input_events_.Reset();
+@@ -227,6 +228,7 @@
+ }
+ 
+ void ZwpTextInputV3Impl::Disable() {
++  enabled_ = false;
+   // Avoid sending pending requests if done is received after disabling.
+   pending_ime_data_.Reset();
+   // Do not process pending input events after deactivating.
+@@ -235,11 +237,6 @@
+   Commit();
+ }
+ 
+-bool ZwpTextInputV3Impl::DoneSerialEqualsCommitCount() {
+-  return committed_ime_data_.commit_count ==
+-         applied_input_events_.last_done_serial;
+-}
+-
+ ZwpTextInputV3Impl::ContentType ZwpTextInputV3Impl::GetContentType(
+     ui::TextInputType type,
+     uint32_t flags,
+@@ -265,7 +262,6 @@
+ }
+ 
+ bool ZwpTextInputV3Impl::SendCursorRect() {
+-  CHECK(DoneSerialEqualsCommitCount());
+   if (const auto& rect = pending_ime_data_.cursor_rect; rect) {
+     zwp_text_input_v3_set_cursor_rectangle(obj_.get(), rect->x(), rect->y(),
+                                            rect->width(), rect->height());
+@@ -324,7 +320,6 @@
+ }
+ 
+ bool ZwpTextInputV3Impl::SendSurroundingText() {
+-  CHECK(DoneSerialEqualsCommitCount());
+   if (const auto& surrounding = pending_ime_data_.surrounding_text) {
+     zwp_text_input_v3_set_surrounding_text(
+         obj_.get(), surrounding->text.c_str(), surrounding->cursor,
+@@ -350,7 +345,6 @@
+ }
+ 
+ bool ZwpTextInputV3Impl::SendContentType() {
+-  CHECK(DoneSerialEqualsCommitCount());
+   if (const auto& content_type = pending_ime_data_.content_type) {
+     zwp_text_input_v3_set_content_type(obj_.get(), content_type->content_hint,
+                                        content_type->content_purpose);
+@@ -362,7 +356,11 @@
+ }
+ 
+ void ZwpTextInputV3Impl::SendPendingImeData() {
+-  if (!DoneSerialEqualsCommitCount()) {
++  // Never commit text-input state requests while disabled (they are cached in
++  // latest_* and sent atomically on Enable()). While enabled, commit state
++  // updates immediately without waiting for a matching `done` serial so
++  // compositors like Niri (Smithay) and wlroots + Fcitx5 never stall.
++  if (!enabled_) {
+     return;
+   }
+   bool commit = false;
+@@ -400,6 +398,7 @@
+                                  struct zwp_text_input_v3* text_input,
+                                  struct wl_surface* surface) {
+   auto* self = static_cast<ZwpTextInputV3Impl*>(data);
++  self->enabled_ = false;
+   self->connection_->window_manager()->SetTextInputFocusedWindow(nullptr);
+ }
+ 
+--- a/ui/ozone/platform/wayland/host/wayland_input_method_context.cc
++++ b/ui/ozone/platform/wayland/host/wayland_input_method_context.cc
+@@ -319,6 +319,17 @@
+   CreateTextInput();
+   CHECK(!(text_input_v3_ && text_input_v1_))
+       << "Both text-input-v1 and text-input-v3 used at the same time.";
++  if (window_) {
++    if (text_input_v3_) {
++      window_focused_ =
++          connection_->window_manager()->GetCurrentTextInputFocusedWindow() ==
++          window_.get();
++    } else if (text_input_v1_) {
++      window_focused_ =
++          connection_->window_manager()->GetCurrentKeyboardFocusedWindow() ==
++          window_.get();
++    }
++  }
+ }
+ 
+ void WaylandInputMethodContext::SetTextInputV1ForTesting(

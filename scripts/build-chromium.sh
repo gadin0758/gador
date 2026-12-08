@@ -30,6 +30,10 @@ fi
 # Prefer Chromium 158 matched toolchains in third_party/ (includes Crubit/Bindgen/Clang plugins),
 # falling back to Arch system Clang/Rust only if absent.
 mkdir -p "$OUT_DIR"
+GADOR_ENABLE_WIDEVINE_GN="false"
+if [ "${GADOR_ENABLE_WIDEVINE:-0}" = "1" ] || [ "${GADOR_ENABLE_WIDEVINE:-false}" = "true" ]; then
+  GADOR_ENABLE_WIDEVINE_GN="true"
+fi
 cat > "$OUT_DIR/args.gn" <<EOF
 # gador fast incremental developer build
 is_debug = false
@@ -48,11 +52,15 @@ treat_warnings_as_errors = false
 fatal_linker_warnings = false
 
 # Trim optional desktop bloat for faster compilation
+# Note: HEVC hardware decoding is enabled by default via VA-API (use_vaapi=true,
+# enable_platform_hevc=true). Widevine EME registration can be opted in with
+# GADOR_ENABLE_WIDEVINE=1 when supplying a licensed libwidevinecdm.so at runtime.
 use_qt5 = false
 use_qt6 = false
 use_pulseaudio = true
 use_vaapi = true
-enable_widevine = false
+enable_platform_hevc = true
+enable_widevine = ${GADOR_ENABLE_WIDEVINE_GN:-false}
 proprietary_codecs = true
 ffmpeg_branding = "Chrome"
 EOF

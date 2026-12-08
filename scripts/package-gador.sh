@@ -11,6 +11,15 @@ if [ ! -x "$OUT_DIR/chrome" ]; then
   exit 1
 fi
 
+# 防止打包开启 DCHECK_ALWAYS_ON 的调试断言产物（会导致复杂站点如 Bilibili 触发开发断言而 SIGSEGV）
+if [ "${GADOR_ALLOW_DCHECK:-0}" != "1" ] && [ -f "$OUT_DIR/obj/base/base.ninja" ]; then
+  if grep -q -- '-DDCHECK_ALWAYS_ON=1' "$OUT_DIR/obj/base/base.ninja"; then
+    echo "[ERR] Refusing to package a DCHECK_ALWAYS_ON=1 build from $OUT_DIR" >&2
+    echo "      Set dcheck_always_on = false in $OUT_DIR/args.gn and rebuild chrome (or pass GADOR_ALLOW_DCHECK=1 for debug)." >&2
+    exit 1
+  fi
+fi
+
 echo "[PACKAGE] Incrementally assembling gador distribution into $DIST_DIR ..."
 mkdir -p "$DIST_DIR/bin" "$DIST_DIR/lib/gador-engine" "$DIST_DIR/clients/skills"
 
@@ -90,6 +99,65 @@ has_user_data_dir() {
   return 1
 }
 
+extract_user_data_dir() {
+  local prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--user-data-dir" ]; then
+      printf '%s' "$arg"
+      return 0
+    fi
+    case "$arg" in
+      --user-data-dir=*)
+        printf '%s' "${arg#--user-data-dir=}"
+        return 0
+        ;;
+    esac
+    prev="$arg"
+  done
+  printf '%s' "$GADOR_DATA_DIR"
+}
+
+supersede_headless_daemon() {
+  local data_dir="$1"
+  local sock_path="$2"
+  local lock_link="$data_dir/SingletonLock"
+  local lock_pid=""
+  if [ -L "$lock_link" ]; then
+    local target
+    target="$(readlink "$lock_link" 2>/dev/null || true)"
+    lock_pid="${target##*-}"
+    case "$lock_pid" in
+      ''|*[!0-9]*) lock_pid="" ;;
+    esac
+  fi
+  if [ -n "$lock_pid" ] && [ -r "/proc/$lock_pid/cmdline" ]; then
+    local cmdline
+    cmdline="$(tr '\0' ' ' < "/proc/$lock_pid/cmdline" 2>/dev/null || true)"
+    case "$cmdline" in
+      *--ozone-platform=headless*|*--agent-daemon*)
+        # A windowless/headless daemon holds this profile's SingletonLock and
+        # cannot open visible Wayland/X11 windows. Gracefully stop it so the
+        # desktop browser takes over cleanly (MCP clients auto-reconnect).
+        kill -TERM "$lock_pid" 2>/dev/null || true
+        for _ in $(seq 1 50); do
+          if ! kill -0 "$lock_pid" 2>/dev/null; then
+            break
+          fi
+          sleep 0.1
+        done
+        if kill -0 "$lock_pid" 2>/dev/null; then
+          kill -KILL "$lock_pid" 2>/dev/null || true
+          sleep 0.2
+        fi
+        rm -f "$lock_link" "$data_dir/SingletonSocket" "$data_dir/SingletonCookie" 2>/dev/null || true
+        if [ -S "$sock_path" ]; then
+          rm -f "$sock_path" 2>/dev/null || true
+        fi
+        ;;
+    esac
+  fi
+}
+
 has_load_extension() {
   for arg in "$@"; do
     case "$arg" in
@@ -134,6 +202,56 @@ case "$GADOR_IPV6_MODE" in
     ;;
 esac
 
+# Configure Ozone Wayland + IME flags for desktop/interactive launches so CJK
+# input methods (e.g. Fcitx5 over Wayland text-input-v3 on Niri/wlroots) work
+# reliably even when XWayland DISPLAY is also set or XDG_SESSION_TYPE is unset.
+DESKTOP_IME_FLAGS=()
+configure_desktop_ime() {
+  DESKTOP_IME_FLAGS=()
+  local explicit_platform=""
+  local disable_wayland_ime=0
+  local has_text_input_ver=0
+  local is_headless=0
+  local prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--ozone-platform" ]; then
+      explicit_platform="$arg"
+    fi
+    case "$arg" in
+      --ozone-platform=*)
+        explicit_platform="${arg#--ozone-platform=}"
+        ;;
+      --agent-daemon)
+        is_headless=1
+        ;;
+      --disable-wayland-ime)
+        disable_wayland_ime=1
+        ;;
+      --wayland-text-input-version=*)
+        has_text_input_ver=1
+        ;;
+    esac
+    prev="$arg"
+  done
+  if [ "$is_headless" = "1" ] || [ "$explicit_platform" = "headless" ]; then
+    return 0
+  fi
+  if [ -n "${WAYLAND_DISPLAY:-}" ] && [ "$explicit_platform" != "x11" ]; then
+    if [ -z "$explicit_platform" ]; then
+      DESKTOP_IME_FLAGS+=(--ozone-platform=wayland)
+    fi
+    if [ "$disable_wayland_ime" = "0" ] && [ "$has_text_input_ver" = "0" ]; then
+      DESKTOP_IME_FLAGS+=(--enable-wayland-ime --wayland-text-input-version=3)
+    fi
+  else
+    # X11 / explicit XWayland fallback: ensure GTK IM module connects to Fcitx
+    # when XMODIFIERS points to fcitx but GTK_IM_MODULE was left unset.
+    if [ -z "${GTK_IM_MODULE:-}" ] && [[ "${XMODIFIERS:-}" == *fcitx* ]]; then
+      export GTK_IM_MODULE="fcitx"
+    fi
+  fi
+}
+
 # Optional auto-apply of user's active browser-level VPN profile (and isolated private sidecar).
 # Private VPN configs live strictly in ~/.config/gador/vpn/ and are NEVER bundled in the repo.
 maybe_autostart_vpn() {
@@ -152,6 +270,7 @@ if [ $# -eq 0 ]; then
   maybe_autostart_vpn
   exec "$ROOT/lib/gador-engine/gador-bin" \
     --agent-daemon \
+    --ozone-platform=headless \
     --user-data-dir="$GADOR_DATA_DIR" \
     --class=gador \
     "${IPV6_OPT_FLAGS[@]}" \
@@ -162,6 +281,13 @@ elif [ "${1:-}" = "--desktop" ]; then
   UI_PORT="${GADOR_UI_PORT:-43118}"
   UI_URL="http://127.0.0.1:${UI_PORT}"
   EXT_DIR="$ROOT/clients/extension"
+  TARGET_DATA_DIR="$(extract_user_data_dir "$@")"
+  mkdir -p "$TARGET_DATA_DIR"
+
+  # 0) If a headless --agent-daemon holds SingletonLock on this profile, stop it
+  #    cleanly before launching desktop mode so ProcessSingleton does not forward
+  #    the new-window request into an invisible headless Ozone compositor.
+  supersede_headless_daemon "$TARGET_DATA_DIR" "$SOCK"
 
   # 1) Ensure local Gador Optical Bridge & Console server is running on loopback (for AI lightfield overlay + Settings)
   if ! node -e "fetch('${UI_URL}/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" 2>/dev/null; then
@@ -179,8 +305,8 @@ elif [ "${1:-}" = "--desktop" ]; then
   #    - Opens cleanly onto Gador's New Tab Page (zero double-chrome, zero 127.0.0.1 in address bar)
   #    - Suppresses stale "Chromium 未正确关闭" crash-restore bubble on unclean restarts
   #    - Hosts AgentIpcServer on $SOCK in the same process for seamless AI MCP/Skill integration
-  if ! pgrep -f "gador-bin.*--user-data-dir=${GADOR_DATA_DIR}" >/dev/null 2>&1; then
-    GADOR_DATA_DIR="$GADOR_DATA_DIR" node -e '
+  if ! pgrep -f "gador-bin.*--user-data-dir=${TARGET_DATA_DIR}" >/dev/null 2>&1; then
+    GADOR_DATA_DIR="$TARGET_DATA_DIR" node -e '
       const fs = require("fs");
       const path = require("path");
       const p = path.join(process.env.GADOR_DATA_DIR, "Default", "Preferences");
@@ -244,9 +370,18 @@ elif [ "${1:-}" = "--desktop" ]; then
     EXT_FLAGS=(--load-extension="$EXT_LIST")
   fi
   maybe_autostart_vpn
+  DATA_DIR_FLAG=()
+  if ! has_user_data_dir "$@"; then
+    DATA_DIR_FLAG=(--user-data-dir="$TARGET_DATA_DIR")
+  fi
+  if has_load_extension "$@"; then
+    EXT_FLAGS=()
+  fi
+  configure_desktop_ime "$@"
   exec "$ROOT/lib/gador-engine/gador-bin" \
-    --user-data-dir="$GADOR_DATA_DIR" \
+    "${DATA_DIR_FLAG[@]}" \
     --class=gador \
+    "${DESKTOP_IME_FLAGS[@]}" \
     "${IPV6_OPT_FLAGS[@]}" \
     "${EXT_FLAGS[@]}" \
     --hide-crash-restore-bubble \
@@ -259,22 +394,24 @@ elif [ "${1:-}" = "--raw-desktop" ]; then
   if ! has_load_extension "$@" && [ "${#MOD_EXT_FLAGS[@]}" -gt 0 ]; then
     EXTRA_EXT=("${MOD_EXT_FLAGS[@]}")
   fi
+  configure_desktop_ime "$@"
   maybe_autostart_vpn
   if has_user_data_dir "$@"; then
-    exec "$ROOT/lib/gador-engine/gador-bin" --class=gador "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "$@"
+    exec "$ROOT/lib/gador-engine/gador-bin" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "$@"
   else
-    exec "$ROOT/lib/gador-engine/gador-bin" --user-data-dir="$GADOR_DATA_DIR" --class=gador "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "$@"
+    exec "$ROOT/lib/gador-engine/gador-bin" --user-data-dir="$GADOR_DATA_DIR" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "$@"
   fi
 else
   EXTRA_EXT=()
   if ! has_load_extension "$@" && [ "${#MOD_EXT_FLAGS[@]}" -gt 0 ]; then
     EXTRA_EXT=("${MOD_EXT_FLAGS[@]}")
   fi
+  configure_desktop_ime "$@"
   maybe_autostart_vpn
   if has_user_data_dir "$@"; then
-    exec "$ROOT/lib/gador-engine/gador-bin" --class=gador "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "$@"
+    exec "$ROOT/lib/gador-engine/gador-bin" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "$@"
   else
-    exec "$ROOT/lib/gador-engine/gador-bin" --user-data-dir="$GADOR_DATA_DIR" --class=gador "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "$@"
+    exec "$ROOT/lib/gador-engine/gador-bin" --user-data-dir="$GADOR_DATA_DIR" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "$@"
   fi
 fi
 EOF
