@@ -62,11 +62,27 @@ test("Decoupled Frontend UI Console Shell Gate (Loopback CSRF Guard, /api/state,
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  // 1. Serves decoupled HTML/CSS/JS shell
+  // 1. Serves decoupled HTML/CSS/JS shell & dedicated Gador Modules section separated from Browser Extensions
   const htmlRes = await fetch(`${ui.url}/`);
   assert.equal(htmlRes.status, 200);
   const html = await htmlRes.text();
   assert.ok(html.includes("Gador"));
+  assert.ok(html.includes('id="settings-gador-modules-hub"'), "index.html must expose dedicated Gador Modules hub");
+  assert.ok(html.includes("chrome://settings/#gador-modules"), "index.html must link to chrome://settings/#gador-modules");
+  const nativeGridMatch = html.match(/<div class="native-tools-grid">[\s\S]*?<\/div>/);
+  assert.ok(nativeGridMatch, "native-tools-grid must exist");
+  assert.ok(
+    !nativeGridMatch[0].includes("chrome://settings/#gador-modules"),
+    "Gador Modules must NOT be mixed inside native-tools-grid alongside Browser Extensions"
+  );
+
+  const bridgeRes = await fetch(`${ui.url}/gador-settings-bridge.js`);
+  assert.equal(bridgeRes.status, 200);
+  const bridgeJs = await bridgeRes.text();
+  assert.ok(bridgeJs.includes('"gador-modules": "Gador 模块"'), "bridge must register dedicated Gador 模块 menu item");
+  assert.ok(bridgeJs.includes('extensionsLink: "浏览器扩展"'), "bridge must keep Browser Extensions clearly labeled");
+  assert.ok(bridgeJs.includes("function renderModulesView("), "bridge must include dedicated renderModulesView");
+  assert.ok(bridgeJs.includes("/api/media-watch"), "bridge must integrate media-watch controls");
 
   // 2. Blocks external cross-origin requests (loopback CSRF guard)
   const evilRes = await fetch(`${ui.url}/api/state`, {

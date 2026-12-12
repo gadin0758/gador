@@ -1,0 +1,80 @@
+/* 工具栏弹窗布局：间距、圆角、阴影、颜色全部取自 gador-theme.css 的令牌与组件类。 */
+*,
+*::before,
+*::after { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  width: 280px;
+  padding: var(--gador-pad);
+  background: var(--gador-bg);
+  color: var(--gador-text);
+  font: 400 12.5px/1.45 var(--gador-font);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gador-gap);
+  margin-bottom: var(--gador-gap);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.brand .gador-title { font-size: 14px; }
+
+.beacon {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--gador-aura-soft);
+}
+.beacon > i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--gador-aura);
+}
+.beacon.paused { background: var(--gador-paused-soft); }
+.beacon.paused > i { background: var(--gador-paused); }
+.beacon.idle { background: var(--gador-surface-3); }
+.beacon.idle > i { background: var(--gador-text-dim); }
+
+.card {
+  margin-bottom: var(--gador-gap);
+  padding: calc(var(--gador-pad) * 0.75);
+}
+.status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sub { margin-top: 6px; }
+#btn-toggle-ai {
+  width: 100%;
+  margin-top: var(--gador-gap);
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.grid .gador-btn {
+  min-width: 0;
+  padding: 9px 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#btn-settings { grid-column: 1 / -1; }
+
+.hidden { display: none; }

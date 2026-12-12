@@ -1,0 +1,139 @@
+/* 新标签页布局：间距、圆角、阴影、颜色全部取自 gador-theme.css 的令牌与组件类。 */
+*,
+*::before,
+*::after { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: calc(var(--gador-pad) * 2) var(--gador-pad);
+  background: var(--gador-bg);
+  color: var(--gador-text);
+  font: 400 14px/1.5 var(--gador-font);
+}
+
+.wrap {
+  width: min(600px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: var(--gador-gap);
+}
+
+/* 品牌 */
+.brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--gador-gap);
+  margin-bottom: var(--gador-gap);
+}
+.brand-mark {
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--gador-radius-sm);
+  border: 1px solid var(--gador-border-strong);
+  background: var(--gador-surface-2);
+  color: var(--gador-aura-text);
+  font: 700 20px/1 var(--gador-font);
+}
+.brand .gador-title { font-size: 24px; letter-spacing: 0.02em; }
+
+/* 四引擎切换：分段控件 */
+.engines {
+  align-self: center;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: calc(var(--gador-gap) / 2);
+  padding: calc(var(--gador-gap) / 2);
+}
+.engine-pill { padding: 7px 12px; }
+.engine-pill.active {
+  background: var(--gador-aura-soft);
+  border-color: var(--gador-aura-strong);
+  color: var(--gador-aura-text);
+}
+.engine-pill.active:hover { background: var(--gador-aura-soft); }
+
+/* 搜索框 */
+.search {
+  display: flex;
+  align-items: stretch;
+  gap: var(--gador-gap);
+}
+.search .gador-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 11px 12px;
+  font-size: 15px;
+}
+.search .gador-btn { flex: 0 0 auto; padding-inline: 18px; }
+
+/* AI 运行状态条：默认隐藏，newtab.js 加上 .visible 才显示 */
+.ai-strip {
+  display: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gador-gap);
+}
+.ai-strip.visible { display: flex; }
+.beacon {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--gador-aura-soft);
+}
+.beacon > i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--gador-aura);
+}
+.ai-strip[data-state="USER_ACTIVE"] .beacon { background: var(--gador-paused-soft); }
+.ai-strip[data-state="USER_ACTIVE"] .beacon > i { background: var(--gador-paused); }
+.ai-strip[data-state="USER_ACTIVE"] #ai-label {
+  background: var(--gador-paused-soft);
+  color: var(--gador-paused-text);
+}
+#ai-label {
+  margin-inline-end: auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ai-strip .gador-btn { flex: 0 0 auto; }
+
+/* 快捷入口：列表行 */
+.links {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: calc(var(--gador-gap) / 4);
+  padding: calc(var(--gador-gap) / 2);
+}
+.links .gador-row {
+  appearance: none;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--gador-text);
+  font: 500 13px/1.4 var(--gador-font);
+  text-align: left;
+  cursor: pointer;
+}
+.links .gador-row:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+  justify-content: center;
+}
+.links .gador-row:hover { background: var(--gador-surface-2); }
+
+@media (max-width: 480px) {
+  .links { grid-template-columns: minmax(0, 1fr); }
+}

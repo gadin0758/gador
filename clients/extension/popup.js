@@ -19,13 +19,13 @@ function render(st) {
     beacon.className = "beacon paused";
     statusText.textContent = `AI 已停止 (${st.pageCount} 页)`;
     statusSub.textContent = "AI 写入与截屏已冻结，你可以安全操作或随时恢复。";
-    btnToggle.className = "btn-primary";
+    btnToggle.className = "gador-btn gador-btn--primary";
     btnToggle.textContent = "▶ 恢复 AI 运行";
   } else {
     beacon.className = "beacon";
     statusText.textContent = `AI 正在运行 (${st.runningCount} 页)`;
     statusSub.textContent = "页面边缘已亮起蓝紫同心光环，随时可一键停止。";
-    btnToggle.className = "btn-danger";
+    btnToggle.className = "gador-btn gador-btn--danger";
     btnToggle.textContent = "■ 停止 AI 操作";
   }
 }

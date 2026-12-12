@@ -18,124 +18,96 @@
  * Element IDs are the contract with app.js — keep them when restyling.
  * ========================================================================= */
 
-@property --l1 { syntax: "<color>"; inherits: true; initial-value: #5b6bff; }
-@property --l2 { syntax: "<color>"; inherits: true; initial-value: #2dd4bf; }
+@property --l1 { syntax: "<color>"; inherits: true; initial-value: #7d98ff; }
+@property --l2 { syntax: "<color>"; inherits: true; initial-value: #4cd4a0; }
 @property --l3 { syntax: "<color>"; inherits: true; initial-value: #8b5cf6; }
-@property --state { syntax: "<color>"; inherits: true; initial-value: #9db4ff; }
+@property --state { syntax: "<color>"; inherits: true; initial-value: #7d98ff; }
 @property --angle { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
 
 :root {
-  color-scheme: dark;
-  --base: #06070b;
-  --panel-bg: #0a0c12;
-  --ink: #eef1fb;
-  --ink-2: rgba(238, 241, 251, 0.64);
-  --ink-3: rgba(238, 241, 251, 0.4);
-  --veil: rgba(255, 255, 255, 0.035);
-  --veil-2: rgba(255, 255, 255, 0.065);
-  --veil-3: rgba(255, 255, 255, 0.1);
-  --edge: rgba(255, 255, 255, 0.07);
-  --edge-hi: rgba(255, 255, 255, 0.16);
-  --hair: rgba(255, 255, 255, 0.05);
-  --field: rgba(0, 0, 0, 0.28);
-  --deep: rgba(0, 0, 0, 0.72);
-  --frost: rgba(11, 13, 21, 0.46);
-  --frost-strong: rgba(11, 13, 21, 0.64);
-  --frost-blur: 28px;
-  --frost-sat: 1.55;
+  color-scheme: dark light;
+  --base: var(--gador-bg);
+  --panel-bg: var(--gador-surface);
+  --ink: var(--gador-text);
+  --ink-2: var(--gador-text-dim);
+  --ink-3: var(--gador-text-dim);
+  --veil: color-mix(in oklab, var(--gador-surface-2) 72%, transparent);
+  --veil-2: var(--gador-surface-2);
+  --veil-3: var(--gador-surface-3);
+  --edge: var(--gador-border);
+  --edge-hi: var(--gador-border-strong);
+  --hair: var(--gador-border);
+  --field: var(--gador-surface-2);
+  --deep: rgba(0, 0, 0, 0.52);
+  --frost: color-mix(in oklab, var(--gador-surface) 78%, transparent);
+  --frost-strong: color-mix(in oklab, var(--gador-surface) 92%, transparent);
+  --frost-blur: 24px;
+  --frost-sat: 1.45;
   --orb-blend: screen;
-  --orb-strength: 1;
+  --orb-strength: 0.9;
 
-  --light-idle-1: #5b6bff;
-  --light-idle-2: #2dd4bf;
+  --light-idle-1: var(--gador-aura);
+  --light-idle-2: var(--gador-ok);
   --light-idle-3: #8b5cf6;
-  --light-shared-1: #4f8dff;
+  --light-shared-1: var(--gador-aura);
   --light-shared-2: #22d3ee;
-  --light-shared-3: #5b5bff;
+  --light-shared-3: var(--gador-aura-strong);
   --light-private-1: #b061ff;
   --light-private-2: #f0509c;
-  --light-private-3: #6366f1;
-  --light-warm: #ffb547;
-  --light-ok: #4ade80;
-  --light-danger: #ff5d73;
-  --light-neutral: #b9c2da;
+  --light-private-3: var(--gador-aura-strong);
+  --light-warm: var(--gador-paused);
+  --light-ok: var(--gador-ok);
+  --light-danger: var(--gador-danger);
+  --light-neutral: var(--gador-text-dim);
+  --semantic-ok-text: var(--gador-ok-text);
+  --semantic-warm-text: var(--gador-paused-text);
+  --semantic-danger-text: var(--gador-danger-text);
 
-  --radius: 12px;
-  --radius-lg: 16px;
+  --radius-sm: var(--gador-radius-sm);
+  --radius: var(--gador-radius);
+  --radius-lg: var(--gador-radius-lg);
   --sidebar-w: 252px;
-  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
-  --font-sans: "Inter", "SF Pro Text", system-ui, -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
-  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, monospace;
+  --ease: var(--gador-ease);
+  --dur: var(--gador-dur);
+  --font-sans: var(--gador-font);
+  --font-mono: var(--gador-mono);
 }
 
 @media (prefers-color-scheme: light) {
   :root[data-theme="system"],
   :root:not([data-theme]) {
     color-scheme: light;
-    --base: #ecf0fa;
-    --panel-bg: rgba(255, 255, 255, 0.86);
-    --ink: #121726;
-    --ink-2: rgba(18, 23, 38, 0.68);
-    --ink-3: rgba(18, 23, 38, 0.44);
-    --veil: rgba(255, 255, 255, 0.54);
-    --veil-2: rgba(255, 255, 255, 0.72);
-    --veil-3: rgba(255, 255, 255, 0.92);
-    --edge: rgba(255, 255, 255, 0.84);
-    --edge-hi: rgba(255, 255, 255, 1);
-    --hair: rgba(18, 23, 38, 0.09);
-    --field: rgba(255, 255, 255, 0.8);
-    --deep: rgba(36, 44, 84, 0.16);
-    --frost: rgba(255, 255, 255, 0.62);
-    --frost-strong: rgba(255, 255, 255, 0.84);
-    --frost-sat: 1.65;
+    --veil: color-mix(in oklab, var(--gador-surface-2) 86%, transparent);
+    --deep: rgba(15, 17, 23, 0.16);
+    --frost: color-mix(in oklab, var(--gador-surface) 84%, transparent);
+    --frost-strong: color-mix(in oklab, var(--gador-surface) 96%, transparent);
+    --frost-sat: 1.5;
     --orb-blend: normal;
-    --orb-strength: 0.62;
+    --orb-strength: 0.5;
   }
 }
 
 /* Explicit user theme overrides ALWAYS win over OS / Chromium prefers-color-scheme */
 :root[data-theme="dark"] {
   color-scheme: dark !important;
-  --base: #06070b;
-  --panel-bg: #0a0c12;
-  --ink: #eef1fb;
-  --ink-2: rgba(238, 241, 251, 0.64);
-  --ink-3: rgba(238, 241, 251, 0.4);
-  --veil: rgba(255, 255, 255, 0.035);
-  --veil-2: rgba(255, 255, 255, 0.065);
-  --veil-3: rgba(255, 255, 255, 0.1);
-  --edge: rgba(255, 255, 255, 0.07);
-  --edge-hi: rgba(255, 255, 255, 0.16);
-  --hair: rgba(255, 255, 255, 0.05);
-  --field: rgba(0, 0, 0, 0.28);
-  --deep: rgba(0, 0, 0, 0.72);
-  --frost: rgba(11, 13, 21, 0.58);
-  --frost-strong: rgba(11, 13, 21, 0.78);
-  --frost-sat: 1.5;
+  --veil: color-mix(in oklab, var(--gador-surface-2) 72%, transparent);
+  --deep: rgba(0, 0, 0, 0.52);
+  --frost: color-mix(in oklab, var(--gador-surface) 78%, transparent);
+  --frost-strong: color-mix(in oklab, var(--gador-surface) 92%, transparent);
+  --frost-sat: 1.45;
   --orb-blend: screen;
-  --orb-strength: 1;
+  --orb-strength: 0.9;
 }
 
 :root[data-theme="light"] {
   color-scheme: light !important;
-  --base: #ecf0fa;
-  --panel-bg: rgba(255, 255, 255, 0.86);
-  --ink: #121726;
-  --ink-2: rgba(18, 23, 38, 0.68);
-  --ink-3: rgba(18, 23, 38, 0.44);
-  --veil: rgba(255, 255, 255, 0.54);
-  --veil-2: rgba(255, 255, 255, 0.72);
-  --veil-3: rgba(255, 255, 255, 0.92);
-  --edge: rgba(255, 255, 255, 0.84);
-  --edge-hi: rgba(255, 255, 255, 1);
-  --hair: rgba(18, 23, 38, 0.09);
-  --field: rgba(255, 255, 255, 0.8);
-  --deep: rgba(36, 44, 84, 0.16);
-  --frost: rgba(255, 255, 255, 0.62);
-  --frost-strong: rgba(255, 255, 255, 0.84);
-  --frost-sat: 1.65;
+  --veil: color-mix(in oklab, var(--gador-surface-2) 86%, transparent);
+  --deep: rgba(15, 17, 23, 0.16);
+  --frost: color-mix(in oklab, var(--gador-surface) 84%, transparent);
+  --frost-strong: color-mix(in oklab, var(--gador-surface) 96%, transparent);
+  --frost-sat: 1.5;
   --orb-blend: normal;
-  --orb-strength: 0.62;
+  --orb-strength: 0.5;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -217,19 +189,24 @@ button[data-busy="true"]::after {
 }
 
 kbd {
-  font: 10px/1 var(--font-mono);
-  padding: 2px 5px;
-  border-radius: 4px;
-  background: var(--veil-2);
-  color: var(--ink-3);
-  box-shadow: inset 0 -1px 0 var(--hair);
+  font: 600 11px/1 var(--gador-mono);
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--gador-border-strong);
+  background: var(--gador-surface-2);
+  color: var(--gador-text-dim);
 }
 
 button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible,
 .tab:focus-visible,
 .segmented input:focus-visible + span {
   outline: none;
-  box-shadow: 0 0 0 2px color-mix(in oklab, var(--l1) 70%, transparent), 0 0 18px -2px var(--l1);
+  box-shadow: var(--gador-ring);
 }
 
 /* ---------------------------------------------------------------- root */
@@ -1100,7 +1077,7 @@ button:focus-visible,
   overflow: hidden;
   border-radius: inherit;
   background: var(--panel-bg);
-  box-shadow: 0 0 0 1px var(--hair), 0 40px 90px -50px var(--deep);
+  box-shadow: 0 0 0 1px var(--gador-border), var(--gador-shadow);
 }
 /* rim light: masked 1px gradient ring, brightest where the cursor is */
 .panel-surface::before {
@@ -1242,9 +1219,9 @@ button:focus-visible,
 }
 .cap-btn:hover { background: var(--veil-2); color: var(--ink); }
 .cap-btn[aria-pressed="true"] { color: var(--ink); background: var(--veil-2); box-shadow: inset 0 1px 0 var(--edge); }
-.cap-btn.warm { color: var(--light-warm); }
+.cap-btn.warm { color: var(--semantic-warm-text); }
 .cap-btn.warm:hover { background: color-mix(in oklab, var(--light-warm) 14%, transparent); box-shadow: 0 0 18px -4px var(--light-warm); }
-.cap-btn.cool { color: var(--light-ok); }
+.cap-btn.cool { color: var(--semantic-ok-text); }
 .cap-btn.cool:hover { background: color-mix(in oklab, var(--light-ok) 14%, transparent); box-shadow: 0 0 18px -4px var(--light-ok); }
 
 /* non-blocking JS dialog, lit from within by warm light */
@@ -1272,7 +1249,7 @@ button:focus-visible,
   font: 600 10px var(--font-mono);
   letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: var(--light-warm);
+  color: var(--semantic-warm-text);
   text-shadow: 0 0 12px var(--light-warm);
 }
 .dialog-msg { margin: 0; font-size: 14px; line-height: 1.55; word-break: break-word; }
@@ -1302,42 +1279,43 @@ input[type="text"]:focus {
 }
 
 .btn {
-  --accent: var(--l1);
+  --accent: var(--gador-aura);
   height: 32px;
   padding: 0 14px;
-  border: 0;
-  border-radius: 9px;
-  background: var(--veil-2);
-  color: var(--ink);
-  font-size: 12.5px;
+  border: 1px solid var(--gador-border-strong);
+  border-radius: var(--gador-radius-sm);
+  background: var(--gador-surface-2);
+  color: var(--gador-text);
+  font-size: 13px;
   font-weight: 500;
   cursor: pointer;
-  box-shadow: inset 0 1px 0 var(--edge);
-  transition: filter 0.2s, background 0.2s, box-shadow 0.25s;
+  box-shadow: var(--gador-shadow-sm);
+  transition: filter var(--gador-dur) var(--gador-ease), background var(--gador-dur) var(--gador-ease), border-color var(--gador-dur) var(--gador-ease), box-shadow var(--gador-dur) var(--gador-ease);
 }
-.btn:hover { background: var(--veil-3); }
-.btn.ghost { background: transparent; color: var(--ink-2); box-shadow: none; }
-.btn.ghost:hover { background: var(--veil-2); color: var(--ink); }
+.btn:hover { background: var(--gador-surface-3); }
+.btn.ghost { background: transparent; border-color: transparent; color: var(--gador-text-dim); box-shadow: none; }
+.btn.ghost:hover { background: var(--gador-surface-2); color: var(--gador-text); }
 .btn.xs { height: 24px; padding: 0 9px; font-size: 11px; border-radius: 7px; }
 .btn.full { width: 100%; }
 .btn.glow {
-  color: #0a0d16;
+  color: #0b0e17;
   font-weight: 600;
-  background: linear-gradient(180deg, color-mix(in oklab, var(--accent) 78%, white), var(--accent));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 0 26px -6px var(--accent);
+  border-color: transparent;
+  background: var(--accent);
+  box-shadow: var(--gador-shadow-sm);
 }
-.btn.glow:hover { filter: brightness(1.08); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), 0 0 34px -4px var(--accent); }
-.dialog-card .btn.glow { --accent: var(--light-warm); }
+.btn.glow:hover { background: var(--gador-aura-strong); box-shadow: 0 0 22px -6px var(--accent); }
+.dialog-card .btn.glow { --accent: var(--gador-paused); }
 
 .chip {
   padding: 2px 8px;
   border-radius: 999px;
-  font: 600 10px var(--font-mono);
-  color: var(--light-ok);
-  background: color-mix(in oklab, var(--light-ok) 12%, transparent);
-  box-shadow: 0 0 16px -6px var(--light-ok);
+  font: 600 10.5px var(--gador-mono);
+  color: var(--semantic-ok-text);
+  background: color-mix(in oklab, var(--gador-ok) 14%, var(--gador-surface-2));
+  box-shadow: inset 0 0 0 1px var(--gador-border);
 }
-.chip.warn { color: var(--light-warm); background: color-mix(in oklab, var(--light-warm) 12%, transparent); box-shadow: 0 0 16px -6px var(--light-warm); }
+.chip.warn { color: var(--semantic-warm-text); background: var(--gador-paused-soft); box-shadow: inset 0 0 0 1px var(--gador-border); }
 
 /* --------------------------------------------------------------- sheets */
 
@@ -1590,20 +1568,20 @@ input[type="text"]:focus {
   .essential { height: 40px; }
 }
 
-:root[data-theme="light"] .zen[data-control="USER_OBSERVING"] { --state: #6f7dff; }
-:root[data-theme="light"] .grain { opacity: 0.05; }
-:root[data-theme="light"] .btn.glow { color: #fff; }
-:root[data-theme="light"] .frame { box-shadow: 0 0 0 1px var(--hair), 0 24px 60px -30px color-mix(in oklab, var(--l1) 45%, transparent); }
+:root[data-theme="light"] .zen[data-control="USER_OBSERVING"] { --state: var(--gador-aura-strong); }
+:root[data-theme="light"] .grain { opacity: 0.04; }
+:root[data-theme="light"] .btn.glow { color: #0b0e17; }
+:root[data-theme="light"] .frame { box-shadow: 0 0 0 1px var(--gador-border), var(--gador-shadow); }
 
 @media (prefers-color-scheme: light) {
   :root[data-theme="system"] .zen[data-control="USER_OBSERVING"],
-  :root:not([data-theme]) .zen[data-control="USER_OBSERVING"] { --state: #6f7dff; }
+  :root:not([data-theme]) .zen[data-control="USER_OBSERVING"] { --state: var(--gador-aura-strong); }
   :root[data-theme="system"] .grain,
-  :root:not([data-theme]) .grain { opacity: 0.05; }
+  :root:not([data-theme]) .grain { opacity: 0.04; }
   :root[data-theme="system"] .btn.glow,
-  :root:not([data-theme]) .btn.glow { color: #fff; }
+  :root:not([data-theme]) .btn.glow { color: #0b0e17; }
   :root[data-theme="system"] .frame,
-  :root:not([data-theme]) .frame { box-shadow: 0 0 0 1px var(--hair), 0 24px 60px -30px color-mix(in oklab, var(--l1) 45%, transparent); }
+  :root:not([data-theme]) .frame { box-shadow: 0 0 0 1px var(--gador-border), var(--gador-shadow); }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1818,22 +1796,22 @@ input[type="text"]:focus {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 18px 20px;
-  border-radius: 16px;
+  gap: var(--gador-gap);
+  padding: var(--gador-pad) 20px;
+  border-radius: var(--gador-radius);
   background: var(--frost-strong);
   backdrop-filter: blur(var(--frost-blur)) saturate(var(--frost-sat));
   box-shadow:
-    inset 0 1px 0 var(--edge),
-    0 0 0 1px var(--hair),
-    0 14px 36px -22px var(--deep);
-  transition: box-shadow 0.25s var(--ease), transform 0.2s var(--ease), background 0.2s ease;
+    inset 0 1px 0 var(--gador-border),
+    0 0 0 1px var(--gador-border),
+    var(--gador-shadow-sm);
+  transition: box-shadow var(--gador-dur) var(--gador-ease), transform var(--gador-dur) var(--gador-ease), background var(--gador-dur) var(--gador-ease);
 }
 .glass-card:hover {
   box-shadow:
-    inset 0 1px 0 var(--edge-hi),
-    0 0 0 1px color-mix(in oklab, var(--l1) 30%, var(--hair)),
-    0 18px 42px -20px color-mix(in oklab, var(--l1) 28%, var(--deep));
+    inset 0 1px 0 var(--gador-border-strong),
+    0 0 0 1px color-mix(in oklab, var(--gador-aura) 32%, var(--gador-border)),
+    var(--gador-shadow);
 }
 .card-head {
   display: flex;
@@ -2505,9 +2483,9 @@ input[type="text"]:focus {
  * ========================================================================= */
 
 .ai-beacon {
-  --ai-orb: #7d98ff;
-  --ai-orb-soft: rgba(125, 152, 255, 0.34);
-  --ai-orb-ring: rgba(138, 162, 255, 0.28);
+  --ai-orb: var(--gador-aura);
+  --ai-orb-soft: var(--gador-aura-soft);
+  --ai-orb-ring: color-mix(in oklab, var(--gador-aura) 34%, transparent);
   position: relative;
   display: inline-grid;
   place-items: center;
@@ -2571,9 +2549,9 @@ input[type="text"]:focus {
 
 /* Human takeover: calm warm amber pearl (pulse paused so user knows AI is frozen) */
 .ai-beacon[data-control="USER_ACTIVE"] {
-  --ai-orb: #ffb547;
-  --ai-orb-soft: rgba(255, 181, 71, 0.34);
-  --ai-orb-ring: rgba(255, 181, 71, 0.3);
+  --ai-orb: var(--gador-paused);
+  --ai-orb-soft: var(--gador-paused-soft);
+  --ai-orb-ring: color-mix(in oklab, var(--gador-paused) 36%, transparent);
 }
 .ai-beacon[data-control="USER_ACTIVE"]::before,
 .ai-beacon[data-control="USER_ACTIVE"]::after {
@@ -2609,20 +2587,20 @@ input[type="text"]:focus {
   border: 0;
   border-radius: 6px;
   cursor: pointer;
-  background: color-mix(in oklab, var(--light-danger) 18%, var(--veil-2));
-  color: var(--light-danger);
-  box-shadow: inset 0 1px 0 var(--edge), 0 0 12px -4px var(--light-danger);
-  transition: transform 0.14s ease, background 0.16s ease, box-shadow 0.2s ease;
+  background: color-mix(in oklab, var(--gador-danger) 18%, var(--gador-surface-2));
+  color: var(--semantic-danger-text);
+  box-shadow: inset 0 1px 0 var(--gador-border), 0 0 12px -4px var(--gador-danger);
+  transition: transform var(--gador-dur) var(--gador-ease), background var(--gador-dur) var(--gador-ease), box-shadow var(--gador-dur) var(--gador-ease);
 }
 .ai-stop-btn:hover {
   transform: scale(1.06);
-  background: color-mix(in oklab, var(--light-danger) 30%, var(--veil-2));
-  box-shadow: inset 0 1px 0 var(--edge-hi), 0 0 16px -3px var(--light-danger);
+  background: color-mix(in oklab, var(--gador-danger) 30%, var(--gador-surface-2));
+  box-shadow: inset 0 1px 0 var(--gador-border-strong), 0 0 16px -3px var(--gador-danger);
 }
 .ai-stop-btn.stopped {
-  background: color-mix(in oklab, var(--l1) 20%, var(--veil-2));
-  color: var(--ink);
-  box-shadow: inset 0 1px 0 var(--edge), 0 0 12px -4px var(--l1);
+  background: color-mix(in oklab, var(--gador-aura) 20%, var(--gador-surface-2));
+  color: var(--gador-text);
+  box-shadow: inset 0 1px 0 var(--gador-border), 0 0 12px -4px var(--gador-aura);
 }
 .ai-stop-btn svg { width: 11px; height: 11px; }
 
@@ -2645,29 +2623,30 @@ input[type="text"]:focus {
   cursor: pointer;
   font-size: 11.5px;
   font-weight: 600;
-  background: color-mix(in oklab, var(--light-danger) 20%, var(--veil-2));
-  color: var(--light-danger);
-  box-shadow: inset 0 1px 0 var(--edge), 0 0 16px -5px var(--light-danger);
-  transition: background 0.16s ease, box-shadow 0.2s ease;
+  background: color-mix(in oklab, var(--gador-danger) 18%, var(--gador-surface-2));
+  color: var(--semantic-danger-text);
+  box-shadow: inset 0 1px 0 var(--gador-border), 0 0 16px -5px var(--gador-danger);
+  transition: background var(--gador-dur) var(--gador-ease), box-shadow var(--gador-dur) var(--gador-ease);
 }
 .ai-stop-pill:hover {
-  background: color-mix(in oklab, var(--light-danger) 32%, var(--veil-2));
+  background: color-mix(in oklab, var(--gador-danger) 28%, var(--gador-surface-2));
 }
 .ai-stop-pill.stopped {
-  background: color-mix(in oklab, var(--l1) 22%, var(--veil-2));
-  color: var(--ink);
-  box-shadow: inset 0 1px 0 var(--edge), 0 0 14px -5px var(--l1);
+  background: color-mix(in oklab, var(--gador-aura) 22%, var(--gador-surface-2));
+  color: var(--gador-text);
+  box-shadow: inset 0 1px 0 var(--gador-border), 0 0 14px -5px var(--gador-aura);
 }
 
 .cap-btn.danger,
 .btn.danger-soft {
-  background: color-mix(in oklab, var(--light-danger) 20%, var(--veil-2));
-  color: var(--light-danger);
-  box-shadow: inset 0 1px 0 var(--edge), 0 0 14px -5px var(--light-danger);
+  background: color-mix(in oklab, var(--gador-danger) 16%, var(--gador-surface-2));
+  color: var(--semantic-danger-text);
+  border-color: color-mix(in oklab, var(--gador-danger) 32%, var(--gador-border));
+  box-shadow: var(--gador-shadow-sm);
 }
 .cap-btn.danger:hover,
 .btn.danger-soft:hover {
-  background: color-mix(in oklab, var(--light-danger) 32%, var(--veil-2));
+  background: color-mix(in oklab, var(--gador-danger) 26%, var(--gador-surface-2));
 }
 
 /* =========================================================================

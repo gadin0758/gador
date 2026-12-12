@@ -69,6 +69,13 @@ document.getElementById("btn-incognito").onclick = () => {
   chrome.runtime.sendMessage({ type: "OPEN_INCOGNITO" });
 };
 
+const btnGoogleLogin = document.getElementById("btn-google-login");
+if (btnGoogleLogin) {
+  btnGoogleLogin.onclick = () => {
+    location.href = "https://accounts.google.com/";
+  };
+}
+
 for (const btn of document.querySelectorAll("[data-open-hash]")) {
   btn.onclick = () => {
     chrome.runtime.sendMessage({ type: "OPEN_CONSOLE", hash: btn.dataset.openHash });
@@ -82,6 +89,8 @@ function renderAi(st) {
     return;
   }
   aiStrip.classList.add("visible");
+  // 仅供样式区分运行 / 已停止两种外观，不参与任何逻辑
+  aiStrip.dataset.state = st.state === "USER_ACTIVE" ? "USER_ACTIVE" : "AGENT_RUNNING";
   if (st.state === "USER_ACTIVE") {
     aiLabel.textContent = `AI 已停止 (${st.pageCount} 页)`;
     btnStop.textContent = "▶ 恢复 AI";

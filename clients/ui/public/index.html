@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="dark light" />
   <title>Gador — AI Agent Browser</title>
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="stylesheet" href="/gador-theme.css" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -754,9 +755,9 @@
                 <button class="btn ghost xs" data-open-native="chrome://history" type="button">历史记录 (Ctrl+H)</button>
                 <button class="btn ghost xs" data-open-native="chrome://bookmarks" type="button">书签管理器</button>
                 <button class="btn ghost xs" data-open-native="chrome://downloads" type="button">下载内容 (Ctrl+J)</button>
-                <button class="btn ghost xs" data-open-native="chrome://extensions" type="button">扩展与插件管理</button>
-                <button class="btn ghost xs" data-open-native="https://chromewebstore.google.com" type="button">Chrome 插件商店</button>
-                <button class="btn ghost xs" data-open-native="chrome://extensions/shortcuts" type="button">插件快捷键</button>
+                <button class="btn ghost xs" data-open-native="chrome://extensions" type="button">浏览器扩展管理</button>
+                <button class="btn ghost xs" data-open-native="https://chromewebstore.google.com" type="button">扩展商店</button>
+                <button class="btn ghost xs" data-open-native="chrome://extensions/shortcuts" type="button">扩展快捷键</button>
                 <button class="btn ghost xs" data-open-native="chrome://settings/search" type="button">搜索引擎</button>
                 <button class="btn ghost xs" data-open-native="chrome://settings/onStartup" type="button">启动时打开</button>
                 <button class="btn ghost xs" data-open-native="chrome://settings/defaultBrowser" type="button">默认浏览器</button>
@@ -772,6 +773,23 @@
                 <button class="btn ghost xs" data-open-native="chrome://settings/addresses" type="button">地址与自动填充</button>
                 <button class="btn ghost xs" data-open-native="chrome://settings/privacy" type="button">隐私与安全</button>
                 <button class="btn ghost xs" data-open-native="chrome://settings/clearBrowserData" type="button">清除浏览记录</button>
+              </div>
+            </article>
+          </div>
+
+          <!-- Dedicated Gador Modules Section (strictly separated from regular Browser Extensions) -->
+          <div class="hub-grid">
+            <article class="glass-card spotlight-card" id="settings-gador-modules-hub">
+              <div class="card-head">
+                <div>
+                  <span class="card-kicker">GADOR MODULES · 独立模块专属区</span>
+                  <h2>Gador 模块中心（与浏览器扩展完全分离）</h2>
+                </div>
+                <span class="status-pill ok">Ed25519 签名校验</span>
+              </div>
+              <p class="card-desc">集中管理经 Ed25519 签名验证与沙箱隔离的 Gador 能力模块（如独立 VPN、隐私与指纹防护、双模视频流感知 <code>media-watch</code>），与常规 Chrome 商店扩展物理分区。</p>
+              <div class="account-actions">
+                <button class="btn glow xs" data-open-native="chrome://settings/#gador-modules" type="button">打开 Gador 模块专属管理页</button>
               </div>
             </article>
           </div>
