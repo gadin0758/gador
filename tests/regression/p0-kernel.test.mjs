@@ -40,17 +40,17 @@ test("Fixture dual-origin server serves auth, OOPIF, popup, dialog, throttle, an
   try {
     assert.notEqual(fixtures.originA, fixtures.originB);
 
-    const loginRes = await fetch(`${fixtures.originA}/auth/login?user=gadin`);
+    const loginRes = await fetch(`${fixtures.originA}/auth/login?user=alice`);
     assert.equal(loginRes.status, 200);
     const setCookies = loginRes.headers.getSetCookie();
-    assert.ok(setCookies.some((c) => c.includes("ba_session=gadin_secret") && c.includes("HttpOnly")));
+    assert.ok(setCookies.some((c) => c.includes("ba_session=alice_secret") && c.includes("HttpOnly")));
 
     const unauth = await (await fetch(`${fixtures.originA}/auth/whoami`)).json();
     assert.equal(unauth.authenticated, false);
 
     const authed = await (
       await fetch(`${fixtures.originA}/auth/whoami`, {
-        headers: { Cookie: "ba_session=gadin_secret" },
+        headers: { Cookie: "ba_session=alice_secret" },
       })
     ).json();
     assert.equal(authed.authenticated, true);
@@ -112,7 +112,7 @@ test("P0/P1 Kernel Contract Regression Suite (UDS 0600, Dual-Auth, 50x Hot-Mount
 
     const pShared = await client.openPage({
       spaceId: shared.spaceId,
-      url: `${fixtures.originA}/auth/login?user=gadin`,
+      url: `${fixtures.originA}/auth/login?user=alice`,
     });
     const pPriv = await client.openPage({
       spaceId: priv.spaceId,

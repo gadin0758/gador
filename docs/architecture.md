@@ -109,10 +109,10 @@ flowchart TB
 #### 1. 核心机制：同进程 `Profile*` 共享 vs `OTRProfileID` 隔离
 
 - **锚点文件**：
-  - [profile.h](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/chrome/browser/profiles/profile.h#L83-L255)
-  - [profile_keyed_service_factory.h](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/chrome/browser/profiles/profile_keyed_service_factory.h#L56-L84)
-  - [chrome_browser_main_extra_parts_profiles.cc](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc#L1-L120)
-  - [devtools_browser_context_manager.cc](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/chrome/browser/devtools/devtools_browser_context_manager.cc#L86-L101)
+  - [profile.h](../sources/chromium-158.0.8127.36/chrome/browser/profiles/profile.h#L83-L255)
+  - [profile_keyed_service_factory.h](../sources/chromium-158.0.8127.36/chrome/browser/profiles/profile_keyed_service_factory.h#L56-L84)
+  - [chrome_browser_main_extra_parts_profiles.cc](../sources/chromium-158.0.8127.36/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc#L1-L120)
+  - [devtools_browser_context_manager.cc](../sources/chromium-158.0.8127.36/chrome/browser/devtools/devtools_browser_context_manager.cc#L86-L101)
 
 - **设计细节**：
   - `AgentSpaceManager` 实现为挂载在原始 `Profile` 上的 `ProfileKeyedService`（使用 `ProfileSelections::Builder()` 默认策略，仅挂载在主 Regular Profile，不为 OTR 重复创建管理器）。
@@ -140,18 +140,18 @@ flowchart TB
 
 #### 1. 为什么核心通讯不走浏览器插件，也不走 `--remote-debugging-port`？
 
-- **不走插件**：扩展的 `chrome.debugger` 在 [target_handler.cc:188-193](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/chrome/browser/devtools/protocol/target_handler.cc#L188-L193) 被明确标记为 `untrusted` 客户端；Content Script 注入会额外引入 DOM/资源痕迹、`isTrusted = false` 事件限制、CSP/OOPIF 盲区及 MV3 Service Worker 休眠断连问题。
-- **不走默认 `--remote-debugging-port`**：[remote_debugging_server.cc:161-183](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/chrome/browser/devtools/remote_debugging_server.cc#L161-L183) 暴露本机 TCP 端口且存在全局 Target 越权风险，同时会触发 [chrome_devtools_manager_delegate.cc:562-594](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/chrome/browser/devtools/chrome_devtools_manager_delegate.cc#L562-L594) 的全局调试警示栏；且默认 [target_handler.cc:148-159](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/chrome/browser/devtools/protocol/target_handler.cc#L148-L159) 会把新页面插进用户正在使用的个人窗口。
+- **不走插件**：扩展的 `chrome.debugger` 在 [target_handler.cc:188-193](../sources/chromium-158.0.8127.36/chrome/browser/devtools/protocol/target_handler.cc#L188-L193) 被明确标记为 `untrusted` 客户端；Content Script 注入会额外引入 DOM/资源痕迹、`isTrusted = false` 事件限制、CSP/OOPIF 盲区及 MV3 Service Worker 休眠断连问题。
+- **不走默认 `--remote-debugging-port`**：[remote_debugging_server.cc:161-183](../sources/chromium-158.0.8127.36/chrome/browser/devtools/remote_debugging_server.cc#L161-L183) 暴露本机 TCP 端口且存在全局 Target 越权风险，同时会触发 [chrome_devtools_manager_delegate.cc:562-594](../sources/chromium-158.0.8127.36/chrome/browser/devtools/chrome_devtools_manager_delegate.cc#L562-L594) 的全局调试警示栏；且默认 [target_handler.cc:148-159](../sources/chromium-158.0.8127.36/chrome/browser/devtools/protocol/target_handler.cc#L148-L159) 会把新页面插进用户正在使用的个人窗口。
 
 #### 2. 进程内 `AgentBridgeService` + Unix Domain Socket 设计
 
 - **锚点文件**：
-  - [chrome_browser_main_extra_parts.h](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/chrome/browser/chrome_browser_main_extra_parts.h#L22-L47)
-  - [devtools_agent_host.h](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/content/public/browser/devtools_agent_host.h#L87-L184)
-  - [devtools_agent_host_client.h](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/content/public/browser/devtools_agent_host_client.h#L24-L91)
-  - [devtools_pipe_handler.cc](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/content/browser/devtools/devtools_pipe_handler.cc#L47-L53)
-  - [chrome_devtools_session.cc](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/chrome/browser/devtools/chrome_devtools_session.cc#L51-L110)
-  - [webmcp_handler.cc](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/chrome/browser/devtools/protocol/webmcp_handler.cc#L13-L32)
+  - [chrome_browser_main_extra_parts.h](../sources/chromium-158.0.8127.36/chrome/browser/chrome_browser_main_extra_parts.h#L22-L47)
+  - [devtools_agent_host.h](../sources/chromium-158.0.8127.36/content/public/browser/devtools_agent_host.h#L87-L184)
+  - [devtools_agent_host_client.h](../sources/chromium-158.0.8127.36/content/public/browser/devtools_agent_host_client.h#L24-L91)
+  - [devtools_pipe_handler.cc](../sources/chromium-158.0.8127.36/content/browser/devtools/devtools_pipe_handler.cc#L47-L53)
+  - [chrome_devtools_session.cc](../sources/chromium-158.0.8127.36/chrome/browser/devtools/chrome_devtools_session.cc#L51-L110)
+  - [webmcp_handler.cc](../sources/chromium-158.0.8127.36/chrome/browser/devtools/protocol/webmcp_handler.cc#L13-L32)
 
 - **启动与传输**：
   1. 新增 `ChromeBrowserMainExtraPartsAgentKernel`，在 `PostProfileInit()` 初始化 `AgentIpcServer`，在 `$XDG_RUNTIME_DIR/gador/ctl.sock` 监听 Unix Domain Socket（目录 `0700`、socket `0600`，校验对端 `SO_PEERCRED` UID == 当前用户 UID）。
@@ -206,18 +206,18 @@ flowchart TB
 #### 1. 脱离 `Browser` / `TabStripModel` 的 `WebContents` 托管模型
 
 - **核心锚点**：
-  - [hidden_target_manager.cc](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/content/browser/devtools/protocol/hidden_target_manager.cc#L25-L126)
-  - [browser_window_interface.h](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/chrome/browser/ui/browser_window/public/browser_window_interface.h#L127-L164)
-  - [web_contents_delegate.h](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/content/public/browser/web_contents_delegate.h#L152-L670)
+  - [hidden_target_manager.cc](../sources/chromium-158.0.8127.36/content/browser/devtools/protocol/hidden_target_manager.cc#L25-L126)
+  - [browser_window_interface.h](../sources/chromium-158.0.8127.36/chrome/browser/ui/browser_window/public/browser_window_interface.h#L127-L164)
+  - [web_contents_delegate.h](../sources/chromium-158.0.8127.36/content/public/browser/web_contents_delegate.h#L152-L670)
 
 - **运行方式**：
   - 每个 `AgentPage` 由 `AgentSpace` 直接持有 `std::unique_ptr<content::WebContents>`，创建时设置 `create_params.initially_hidden = true`，**永不加入任何个人 `Browser` 的 `TabStripModel`**。
-  - 复用 Chromium 158 已验证的后台防节流机制（参考 [hidden_target_manager.cc:60-69](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/content/browser/devtools/protocol/hidden_target_manager.cc#L60-L69)）：通过 `AgentWebContentsObserver` 跟踪主帧 `RenderProcessHost`，在进程切换时调用 `OnBoostForBackgroundExecutionAdded()` / `OnBoostForBackgroundExecutionRemoved()`，让隐藏的 Agent 页面以**前台调度优先级 (`kUserBlocking`)** 运行，同时在无人观看/未截图时跳过无谓的合成器开销。
-  - 进程保活：只要存在活跃的 `AgentSpace`，持有 `ScopedKeepAlive` 与 `ScopedProfileKeepAlive`（参考 [chrome_devtools_manager_delegate.cc:208-221](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/chrome/browser/devtools/chrome_devtools_manager_delegate.cc#L208-L221)），确保用户关闭全部个人浏览窗口后，后台正在跑的 Agent 任务不会意外被杀死。
+  - 复用 Chromium 158 已验证的后台防节流机制（参考 [hidden_target_manager.cc:60-69](../sources/chromium-158.0.8127.36/content/browser/devtools/protocol/hidden_target_manager.cc#L60-L69)）：通过 `AgentWebContentsObserver` 跟踪主帧 `RenderProcessHost`，在进程切换时调用 `OnBoostForBackgroundExecutionAdded()` / `OnBoostForBackgroundExecutionRemoved()`，让隐藏的 Agent 页面以**前台调度优先级 (`kUserBlocking`)** 运行，同时在无人观看/未截图时跳过无谓的合成器开销。
+  - 进程保活：只要存在活跃的 `AgentSpace`，持有 `ScopedKeepAlive` 与 `ScopedProfileKeepAlive`（参考 [chrome_devtools_manager_delegate.cc:208-221](../sources/chromium-158.0.8127.36/chrome/browser/devtools/chrome_devtools_manager_delegate.cc#L208-L221)），确保用户关闭全部个人浏览窗口后，后台正在跑的 Agent 任务不会意外被杀死。
 
 #### 2. `AgentWebContentsDelegate`：彻底防止页面「逃逸」到个人窗口
 
-重写 [web_contents_delegate.h](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/content/public/browser/web_contents_delegate.h) 中的关键虚函数：
+重写 [web_contents_delegate.h](../sources/chromium-158.0.8127.36/content/public/browser/web_contents_delegate.h) 中的关键虚函数：
 
 | 虚函数（源码行号） | Agent 空间行为 |
 | :--- | :--- |
@@ -260,8 +260,8 @@ flowchart TB
 #### 1. 源码锚点：如何彻底切断操作系统网络/代理设置的影响？
 
 - **锚点文件**：
-  - [target_handler.cc:1694-1722](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/content/browser/devtools/protocol/target_handler.cc#L1694-L1722)（`ApplyNetworkContextParamsOverrides`）
-  - [storage_partition.h:104](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/content/public/browser/storage_partition.h#L104)（`GetNetworkContext()`）
+  - [target_handler.cc:1694-1722](../sources/chromium-158.0.8127.36/content/browser/devtools/protocol/target_handler.cc#L1694-L1722)（`ApplyNetworkContextParamsOverrides`）
+  - [storage_partition.h:104](../sources/chromium-158.0.8127.36/content/public/browser/storage_partition.h#L104)（`GetNetworkContext()`）
 
 在 Chromium 158 中，当构建 `network::mojom::NetworkContextParams` 时，只要**解绑默认的系统代理监听接收端**（`context_params->proxy_config_client_receiver` 不再绑定到 OS 的 `SystemProxyConfigService`，而是绑定到自己写的 `AgentProxyConfigClient`），就能**彻底屏蔽宿主机系统代理变更、环境变量（`http_proxy`/`ALL_PROXY`）或桌面环境网络切换对本浏览器的干扰**，同时支持运行时通过 `OnProxyConfigUpdated(...)` 热切换出口而无需重启浏览器。
 
@@ -300,7 +300,7 @@ flowchart TB
 为了让上层 AI Agent 的操作既省 Token 又高成功率，且完全不依赖扩展脚本注入，感知引擎按以下优先级工作：
 
 1. **L1：原生 WebMCP 发现（最高优先）**
-   - 依托 Chromium 158 已内置的 [webmcp_handler.cc](/home/gadin/.t3/projects/brower-agent/sources/chromium-158.0.8127.36/chrome/browser/devtools/protocol/webmcp_handler.cc)，当页面注册了标准工具时，直接返回结构化 Tool Schema 并原地执行，跳过 DOM 解析。
+   - 依托 Chromium 158 已内置的 [webmcp_handler.cc](../sources/chromium-158.0.8127.36/chrome/browser/devtools/protocol/webmcp_handler.cc)，当页面注册了标准工具时，直接返回结构化 Tool Schema 并原地执行，跳过 DOM 解析。
 2. **L2：原生 C++ 紧凑语义快照（主力通用层）**
    - 直接在浏览器进程内遍历主帧及所有同源/跨进程 OOPIF 的 AXTree + 关键 DOM 属性，完成三件事：
      - **语义裁剪**：剔除纯空白文本节点、折叠无名无语义的冗余嵌套 `generic`/`container`，保留标题、正文、表单、链接、按钮、表格与 iframe 边界；
