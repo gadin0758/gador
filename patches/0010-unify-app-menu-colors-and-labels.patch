@@ -1,0 +1,131 @@
+--- a/chrome/browser/ui/color/chrome_color_mixer.cc
++++ b/chrome/browser/ui/color/chrome_color_mixer.cc
+@@ -372,12 +372,12 @@
+   mixer[kColorAppMenuToolsAndActionsBackground] = {
+       ui::kColorSysNeutralContainer};
+   mixer[kColorAppMenuToolsAndActionsForeground] = {ui::kColorSysOnSurface};
+-  mixer[kColorAppMenuBlockButtonBackground] = {ui::kColorSysSurface};
++  mixer[kColorAppMenuBlockButtonBackground] = {ui::kColorSysBaseContainer};
+   mixer[kColorAppMenuBlockButtonBackgroundHovered] = {
+       ui::kColorSysStateHoverOnSubtle};
+-  mixer[kColorAppMenuBlockButtonBorder] = {ui::kColorSysTonalOutline};
+-  mixer[kColorAppMenuBlockButtonForeground] = {ui::kColorSysPrimary};
+-  mixer[kColorAppMenuFooterButtonForeground] = {ui::kColorSysPrimary};
++  mixer[kColorAppMenuBlockButtonBorder] = {ui::kColorSysDivider};
++  mixer[kColorAppMenuBlockButtonForeground] = {ui::kColorSysOnSurface};
++  mixer[kColorAppMenuFooterButtonForeground] = {ui::kColorSysOnSurface};
+   mixer[kColorAppMenuFooterButtonForegroundHovered] = {ui::kColorSysPrimary};
+   mixer[kColorAppMenuFooterButtonBackgroundHovered] = {
+       ui::kColorSysStateHoverOnSubtle};
+--- a/chrome/browser/ui/color/material_chrome_color_mixer.cc
++++ b/chrome/browser/ui/color/material_chrome_color_mixer.cc
+@@ -218,12 +218,12 @@
+   mixer[kColorAppMenuToolsAndActionsBackground] = {
+       ui::kColorSysNeutralContainer};
+   mixer[kColorAppMenuToolsAndActionsForeground] = {ui::kColorSysOnSurface};
+-  mixer[kColorAppMenuBlockButtonBackground] = {ui::kColorSysSurface};
++  mixer[kColorAppMenuBlockButtonBackground] = {ui::kColorSysBaseContainer};
+   mixer[kColorAppMenuBlockButtonBackgroundHovered] = {
+       ui::kColorSysStateHoverOnSubtle};
+-  mixer[kColorAppMenuBlockButtonBorder] = {ui::kColorSysTonalOutline};
+-  mixer[kColorAppMenuBlockButtonForeground] = {ui::kColorSysPrimary};
+-  mixer[kColorAppMenuFooterButtonForeground] = {ui::kColorSysPrimary};
++  mixer[kColorAppMenuBlockButtonBorder] = {ui::kColorSysDivider};
++  mixer[kColorAppMenuBlockButtonForeground] = {ui::kColorSysOnSurface};
++  mixer[kColorAppMenuFooterButtonForeground] = {ui::kColorSysOnSurface};
+   mixer[kColorAppMenuFooterButtonForegroundHovered] = {ui::kColorSysPrimary};
+   mixer[kColorAppMenuFooterButtonBackgroundHovered] = {
+       ui::kColorSysStateHoverOnSubtle};
+--- a/chrome/browser/ui/views/app_menu/action_app_menu_manager.cc
++++ b/chrome/browser/ui/views/app_menu/action_app_menu_manager.cc
+@@ -634,15 +634,11 @@
+   AppMenuBuilder(root, browser_window_interface_, highlighted_menu_identifier_)
+       .AddSection(DisplayType::kBlock, [this](AppMenuBuilder& section) {
+         Profile* profile = browser_window_interface_->GetProfile();
+-        std::optional<std::u16string> new_tab_text_override;
++        std::optional<std::u16string> new_tab_text_override = u"新标签页";
+         if (profile->IsEnterpriseIsolatedModeProfile()) {
+-          new_tab_text_override = chrome::GetCleanText(
+-              l10n_util::GetStringUTF16(IDS_NEW_ISOLATED_TAB),
+-              chrome::CleanTextOptions::kEllipses);
++          new_tab_text_override = u"新隔离标签";
+         } else if (profile->IsIncognitoProfile()) {
+-          new_tab_text_override = chrome::GetCleanText(
+-              l10n_util::GetStringUTF16(IDS_NEW_INCOGNITO_TAB),
+-              chrome::CleanTextOptions::kEllipses);
++          new_tab_text_override = u"新无痕标签";
+         }
+         section
+             .AddAction(
+@@ -653,7 +649,9 @@
+                      features::IsRoundedIconsEnabled() ? kTabIcon
+                                                        : kNewTabRefreshOldIcon,
+                      ui::kColorIcon, ui::SimpleMenuModel::kDefaultIconSize)})
+-            .AddAction(kActionNewWindow, {.display_type = DisplayType::kBlock});
++            .AddAction(kActionNewWindow,
++                       {.display_type = DisplayType::kBlock,
++                        .text_override = u"新窗口"});
+ 
+         if (!profile->IsGuestSession()) {
+           if (enterprise_isolated_mode::IsolatedModeReplacesIncognito(
+@@ -661,24 +659,12 @@
+             section.AddAction(
+                 kActionNewIsolatedWindow,
+                 {.display_type = DisplayType::kBlock,
+-                 .text_override =
+-                     profile->IsEnterpriseIsolatedModeProfile()
+-                         ? std::make_optional(chrome::GetCleanText(
+-                               l10n_util::GetStringUTF16(
+-                                   IDS_NEW_ISOLATED_WINDOW),
+-                               chrome::CleanTextOptions::kEllipses))
+-                         : std::nullopt});
++                 .text_override = u"隔离窗口"});
+           } else {
+             section.AddAction(
+                 kActionNewIncognitoWindow,
+                 {.display_type = DisplayType::kBlock,
+-                 .text_override =
+-                     profile->IsIncognitoProfile()
+-                         ? std::make_optional(chrome::GetCleanText(
+-                               l10n_util::GetStringUTF16(
+-                                   IDS_NEW_INCOGNITO_WINDOW),
+-                               chrome::CleanTextOptions::kEllipses))
+-                         : std::nullopt,
++                 .text_override = u"无痕窗口",
+                  .element_id = AppMenuModel::kIncognitoMenuItem});
+           }
+         }
+@@ -696,6 +682,10 @@
+ 
+ #if !BUILDFLAG(IS_CHROMEOS)
+         std::u16string profile_name = GetProfileName(profile);
++        if (profile_name.empty() || profile_name == u"您的 Gador" ||
++            profile_name == u"您的 Chromium" || profile_name == u"Your Chromium") {
++          profile_name = u"账号与档案";
++        }
+         std::optional<std::u16string> chip_text;
+         if (!profile->IsOffTheRecord() && !profile->IsGuestSession() &&
+             !profile->IsEnterpriseIsolatedModeProfile() &&
+@@ -1186,7 +1176,7 @@
+       .AddSection(DisplayType::kFooter, [browser_window_interface =
+                                              browser_window_interface_.get()](
+                                             AppMenuBuilder& section) {
+-        section.AddAction(kActionOptions);
++        section.AddAction(kActionOptions, {.text_override = u"设置"});
+ 
+ #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+         section.AddSubmenu(
+@@ -1221,11 +1211,11 @@
+             },
+             {.element_id = AppMenuModel::kHelpMenuItem});
+ #else
+-        section.AddAction(kActionAbout);
++        section.AddAction(kActionAbout, {.text_override = u"关于 Gador"});
+ #endif
+ 
+         if (browser_defaults::kShowExitMenuItem) {
+-          section.AddAction(kActionExit);
++          section.AddAction(kActionExit, {.text_override = u"退出"});
+         }
+ 
+ #if !BUILDFLAG(IS_CHROMEOS)
