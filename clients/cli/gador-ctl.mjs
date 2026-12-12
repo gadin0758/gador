@@ -73,6 +73,13 @@ Commands:
   page close <pageId>
   page attach <pageId> [--interactive]
   page detach <pageId>
+  agent list
+  page assign (--page <pageId> | --tab <tabIndex>) --agent <agentId> [--persistent]
+  page release <pageId>
+  page persistent (--page <pageId> | --tab <tabIndex>) [--off]
+  page claim [--page <pageId>] [--agent <agentId>]
+  page nav-approvals [pageId]
+  page approve-nav <requestId> [--decision <allow_once|allow_domain|deny>]
   takeover request <spaceId> --reason <reason> [--page <pageId>]
   takeover release <spaceId>
   dialog handle <pageId> (--accept | --dismiss) [--prompt <text>]
@@ -338,6 +345,47 @@ async function main() {
         action,
         value: rawVal !== undefined ? Number(rawVal) : undefined,
       });
+    } else if (cmd === "agent" && sub === "list") {
+      result = await client.listAgents({ fromHost: true });
+    } else if (cmd === "page" && sub === "assign") {
+      const agentId = typeof flags.agent === "string" ? flags.agent : rest[0];
+      if (!agentId) {
+        throw new Error("Usage: gador-ctl page assign (--page <pageId> | --tab <tabIndex>) --agent <agentId> [--persistent]");
+      }
+      result = await client.assignPage({
+        fromHost: true,
+        agentId,
+        pageId: typeof flags.page === "string" ? flags.page : undefined,
+        tabIndex: flags.tab !== undefined ? Number(flags.tab) : undefined,
+        persistent: flags.persistent ? true : undefined,
+      });
+    } else if (cmd === "page" && sub === "release") {
+      const pageId = rest[0] || (typeof flags.page === "string" ? flags.page : "");
+      if (!pageId) throw new Error("Usage: gador-ctl page release <pageId>");
+      result = await client.releasePage(pageId, { fromHost: true });
+    } else if (cmd === "page" && sub === "persistent") {
+      result = await client.setPagePersistent({
+        fromHost: true,
+        pageId: typeof flags.page === "string" ? flags.page : rest[0],
+        tabIndex: flags.tab !== undefined ? Number(flags.tab) : undefined,
+        persistent: !flags.off,
+        autoClaim: !flags.off,
+      });
+    } else if (cmd === "page" && sub === "claim") {
+      result = await client.claimPage({
+        pageId: typeof flags.page === "string" ? flags.page : undefined,
+        agentId: typeof flags.agent === "string" ? flags.agent : undefined,
+      });
+    } else if (cmd === "page" && sub === "nav-approvals") {
+      result = await client.listPendingNavigations(rest[0]);
+    } else if (cmd === "page" && sub === "approve-nav") {
+      const reqId = rest[0];
+      if (!reqId) throw new Error("Usage: gador-ctl page approve-nav <requestId> [--decision allow_once|allow_domain|deny]");
+      result = await client.approveNavigation(
+        reqId,
+        typeof flags.decision === "string" ? flags.decision : "allow_once",
+        true
+      );
     } else if (cmd === "rpc") {
       const params = rest[0] ? JSON.parse(rest[0]) : {};
       result = await client.call(sub, params);

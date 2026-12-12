@@ -167,6 +167,104 @@ has_load_extension() {
   return 1
 }
 
+has_disable_except() {
+  for arg in "$@"; do
+    case "$arg" in
+      --disable-extensions-except|--disable-extensions-except=*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+is_headless_daemon() {
+  local prev=""
+  for arg in "$@"; do
+    case "$arg" in
+      --agent-daemon|--ozone-platform=headless) return 0 ;;
+    esac
+    if [ "$prev" = "--ozone-platform" ] && [ "$arg" = "headless" ]; then
+      return 0
+    fi
+    prev="$arg"
+  done
+  return 1
+}
+
+# Headless daemon keeps only AI-relevant extensions (decided 2026-12-13):
+#   --disable-extensions-except  exempts only the module extensions, so profile-installed
+#                                third-party extensions are not loaded (component extensions always load)
+#   --disable-component-extensions-with-background-pages  drops Glic / Contextual Tasks / NTP component
+# Desktop mode is unaffected. GADOR_DAEMON_FULL_EXTENSIONS=1 restores everything.
+DAEMON_EXT_FLAGS=()
+daemon_ext_flags() {
+  # $1: comma-separated extension paths to exempt; rest: launcher args (to respect a caller-provided flag)
+  local exempt="$1"
+  shift
+  DAEMON_EXT_FLAGS=()
+  if [ "${GADOR_DAEMON_FULL_EXTENSIONS:-0}" = "1" ]; then
+    return 0
+  fi
+  # 模块扩展必须始终保留：调用方自带 --load-extension 时，把模块扩展并入豁免列表，
+  # 否则它们既不会被 --load-extension 加载，又会被豁免列表显式禁用。
+  if [ -n "$exempt" ] && [ -n "$MOD_EXTS" ] && [ "$exempt" != "$MOD_EXTS" ]; then
+    exempt="${exempt},${MOD_EXTS}"
+  fi
+  DAEMON_EXT_FLAGS=(--disable-component-extensions-with-background-pages)
+  if ! has_disable_except "$@"; then
+    DAEMON_EXT_FLAGS+=(--disable-extensions-except="$exempt")
+  fi
+}
+
+load_extension_value() {
+  local prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--load-extension" ]; then
+      printf '%s' "$arg"
+      return 0
+    fi
+    case "$arg" in
+      --load-extension=*) printf '%s' "${arg#--load-extension=}"; return 0 ;;
+    esac
+    prev="$arg"
+  done
+  printf '%s' "$MOD_EXTS"
+}
+
+# 无头守护模式的内存档位（2026-12-13）：
+#   GADOR_DAEMON_MEMORY=trim（默认）  关闭后台网络 / 组件更新 / 同步 / 崩溃上报 / 默认应用，静音
+#   GADOR_DAEMON_MEMORY=aggressive     另加 --enable-low-end-device-mode 与 --in-process-gpu
+#                                      （重页面可能因 V8 堆上限 256 MB 加载失败；GPU 不再独立沙箱）
+#   GADOR_DAEMON_MEMORY=off            不加任何内存开关
+# 桌面模式不受影响。
+MEM_TRIM_FLAGS=(
+  --disable-background-networking
+  --disable-component-update
+  --disable-sync
+  --disable-breakpad
+  --metrics-recording-only
+  --no-pings
+  --mute-audio
+  --disable-default-apps
+)
+DAEMON_MEM_FLAGS=()
+daemon_mem_flags() {
+  case "${GADOR_DAEMON_MEMORY:-trim}" in
+    off)
+      DAEMON_MEM_FLAGS=()
+      ;;
+    aggressive)
+      DAEMON_MEM_FLAGS=("${MEM_TRIM_FLAGS[@]}" --enable-low-end-device-mode --in-process-gpu)
+      ;;
+    trim)
+      DAEMON_MEM_FLAGS=("${MEM_TRIM_FLAGS[@]}")
+      ;;
+    *)
+      echo "[gador] unknown GADOR_DAEMON_MEMORY=${GADOR_DAEMON_MEMORY}, falling back to trim" >&2
+      DAEMON_MEM_FLAGS=("${MEM_TRIM_FLAGS[@]}")
+      ;;
+  esac
+}
+
 MOD_EXTS="$(node "$ROOT/modules/cli.mjs" extensions 2>/dev/null || true)"
 MOD_EXT_FLAGS=()
 if [ -n "$MOD_EXTS" ]; then
@@ -268,13 +366,17 @@ maybe_autostart_vpn() {
 # Default to desktop windowless daemon mode unless --desktop or explicit engine flags are passed
 if [ $# -eq 0 ]; then
   maybe_autostart_vpn
+  daemon_ext_flags "$(load_extension_value)"
+  daemon_mem_flags
   exec "$ROOT/lib/gador-engine/gador-bin" \
     --agent-daemon \
     --ozone-platform=headless \
     --user-data-dir="$GADOR_DATA_DIR" \
     --class=gador \
     "${IPV6_OPT_FLAGS[@]}" \
-    "${MOD_EXT_FLAGS[@]}"
+    "${MOD_EXT_FLAGS[@]}" \
+    "${DAEMON_EXT_FLAGS[@]}" \
+    "${DAEMON_MEM_FLAGS[@]}"
 elif [ "${1:-}" = "--desktop" ]; then
   shift
   SOCK="${AGENT_KERNEL_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/gador/ctl.sock}"
@@ -407,11 +509,15 @@ else
     EXTRA_EXT=("${MOD_EXT_FLAGS[@]}")
   fi
   configure_desktop_ime "$@"
+  if is_headless_daemon "$@"; then
+    daemon_ext_flags "$(load_extension_value "$@")" "$@"
+    daemon_mem_flags
+  fi
   maybe_autostart_vpn
   if has_user_data_dir "$@"; then
-    exec "$ROOT/lib/gador-engine/gador-bin" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "$@"
+    exec "$ROOT/lib/gador-engine/gador-bin" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "${DAEMON_EXT_FLAGS[@]}" "${DAEMON_MEM_FLAGS[@]}" "$@"
   else
-    exec "$ROOT/lib/gador-engine/gador-bin" --user-data-dir="$GADOR_DATA_DIR" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "$@"
+    exec "$ROOT/lib/gador-engine/gador-bin" --user-data-dir="$GADOR_DATA_DIR" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "${DAEMON_EXT_FLAGS[@]}" "${DAEMON_MEM_FLAGS[@]}" "$@"
   fi
 fi
 EOF

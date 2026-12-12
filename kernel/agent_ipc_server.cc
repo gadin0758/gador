@@ -17,6 +17,7 @@
 #include "base/values.h"
 #include "chrome/browser/agent_kernel/agent_cdp_bridge.h"
 #include "chrome/browser/agent_kernel/agent_space_manager.h"
+#include "chrome/browser/agent_kernel/core/page_lifecycle_policy.h"
 #include "chrome/browser/agent_kernel/core/security_guard.h"
 #include "chrome/browser/agent_kernel/core/uds_posix_server.h"
 #include "chrome/browser/agent_kernel/network_tunnel_provider.h"
@@ -40,7 +41,65 @@ namespace {
 
 constexpr char kAgentDaemonSwitch[] = "agent-daemon";
 constexpr char kNoStartupWindowSwitch[] = "no-startup-window";
+constexpr char kIdleDiscardSwitch[] = "agent-idle-discard";
+constexpr char kIdleThresholdSecSwitch[] = "agent-idle-threshold-sec";
+constexpr char kMemSoftMbSwitch[] = "agent-mem-soft-mb";
+constexpr char kMemHardMbSwitch[] = "agent-mem-hard-mb";
+constexpr int64_t kDefaultIdleThresholdSec = 600;
+constexpr int64_t kDefaultMemSoftMb = 900;
+constexpr int64_t kDefaultMemHardMb = 1600;
 constexpr auto kUiDispatchTimeout = std::chrono::seconds(20);
+
+// --agent-idle-discard=0|1 (default 1) and --agent-idle-threshold-sec=N
+// (default 600). An illegal threshold keeps the default; 0 is a legal
+// threshold and turns idle discarding into a no-op (see
+// core::DecidePageLifecycle).
+core::PageLifecycleConfig ResolvePageLifecycleConfig() {
+  core::PageLifecycleConfig config;
+  config.idle_threshold_ms = kDefaultIdleThresholdSec * 1000;
+  config.discard_enabled = true;
+
+  const auto* cmd_line = base::CommandLine::ForCurrentProcess();
+  if (!cmd_line) {
+    return config;
+  }
+  if (cmd_line->HasSwitch(kIdleDiscardSwitch)) {
+    const std::string value = cmd_line->GetSwitchValueASCII(kIdleDiscardSwitch);
+    config.discard_enabled = !(value == "0" || value == "false");
+  }
+  if (cmd_line->HasSwitch(kIdleThresholdSecSwitch)) {
+    int64_t seconds = 0;
+    if (core::ParseIdleThresholdSeconds(
+            cmd_line->GetSwitchValueASCII(kIdleThresholdSecSwitch),
+            &seconds)) {
+      config.idle_threshold_ms = seconds * 1000;
+    }
+  }
+  return config;
+}
+
+// --agent-mem-soft-mb=N / --agent-mem-hard-mb=N (defaults 900 / 1600).
+// Digits only, at most 7 digits (≈9.5 TiB); anything else keeps the default.
+// 0 is a legal value: a 0 hard limit disables the whole memory budget, a 0
+// soft limit leaves only the critical tier.
+int64_t ParseMegabytesSwitch(const base::CommandLine* cmd_line,
+                             const char* switch_name, int64_t default_mb) {
+  if (!cmd_line || !cmd_line->HasSwitch(switch_name)) {
+    return default_mb;
+  }
+  const std::string text = cmd_line->GetSwitchValueASCII(switch_name);
+  if (text.empty() || text.size() > 7) {
+    return default_mb;
+  }
+  int64_t value = 0;
+  for (const char c : text) {
+    if (c < '0' || c > '9') {
+      return default_mb;
+    }
+    value = value * 10 + (c - '0');
+  }
+  return value;
+}
 
 bool IsAgentIpcDisabled() {
   const auto* cmd_line = base::CommandLine::ForCurrentProcess();
@@ -143,6 +202,11 @@ base::DictValue PageToDict(const PageSnapshot& p) {
   vp.Set("width", p.viewport.width());
   vp.Set("height", p.viewport.height());
 
+  base::ListValue allowed;
+  for (const auto& dom : p.allowed_domains) {
+    allowed.Append(dom);
+  }
+
   base::DictValue d;
   d.Set("pageId", p.page_id);
   d.Set("spaceId", p.space_id);
@@ -151,7 +215,52 @@ base::DictValue PageToDict(const PageSnapshot& p) {
   d.Set("viewAttached", p.view_attached);
   d.Set("mountCount", static_cast<int>(p.mount_count));
   d.Set("hasOpenDialog", p.has_open_dialog);
+  d.Set("assignedAgentId", p.assigned_agent_id);
+  d.Set("assignedAgentName", p.assigned_agent_name);
+  d.Set("persistentOpen", p.persistent_open);
+  d.Set("autoClaim", p.auto_claim);
+  d.Set("lockedDomain", p.locked_domain);
+  d.Set("allowedDomains", std::move(allowed));
   return d;
+}
+
+base::DictValue AgentToDict(const AgentSessionInfo& a) {
+  base::DictValue d;
+  d.Set("agentId", a.agent_id);
+  d.Set("agentName", a.agent_name);
+  d.Set("clientType", a.client_type);
+  d.Set("peerPid", a.peer_pid);
+  d.Set("leaseTtlMs", static_cast<double>(a.lease_ttl_ms));
+  d.Set("connectedAtMs", static_cast<double>(a.connected_at_ms));
+  d.Set("lastHeartbeatMs", static_cast<double>(a.last_heartbeat_ms));
+  d.Set("assignedPageCount", static_cast<int>(a.assigned_page_count));
+  d.Set("state", a.state);
+  return d;
+}
+
+base::DictValue PendingNavToDict(const PendingNavApprovalInfo& r) {
+  base::DictValue d;
+  d.Set("requestId", r.request_id);
+  d.Set("pageId", r.page_id);
+  d.Set("agentId", r.agent_id);
+  d.Set("agentName", r.agent_name);
+  d.Set("fromUrl", r.from_url);
+  d.Set("fromDomain", r.from_domain);
+  d.Set("targetUrl", r.target_url);
+  d.Set("targetDomain", r.target_domain);
+  d.Set("createdAtMs", static_cast<double>(r.created_at_ms));
+  return d;
+}
+
+std::vector<std::string> ExtractStringList(const base::ListValue* list) {
+  std::vector<std::string> out;
+  if (!list) return out;
+  for (const auto& v : *list) {
+    if (v.is_string() && !v.GetString().empty()) {
+      out.push_back(v.GetString());
+    }
+  }
+  return out;
 }
 
 base::DictValue TunnelToDict(const TunnelStatus& t) {
@@ -224,17 +333,35 @@ void ChromeBrowserMainExtraPartsAgentKernel::PostProfileInit(
   }
 
   if (space_manager_) {
+    // Idle page discard + periodic memory pressure (pure policy in
+    // core/page_lifecycle_policy.h, driven by AgentSpaceManager timers).
+    space_manager_->SetPageLifecycleConfig(ResolvePageLifecycleConfig());
+    const auto* cmd_line = base::CommandLine::ForCurrentProcess();
+    const int64_t soft_mb = ParseMegabytesSwitch(cmd_line, kMemSoftMbSwitch,
+                                                 kDefaultMemSoftMb);
+    const int64_t hard_mb = ParseMegabytesSwitch(cmd_line, kMemHardMbSwitch,
+                                                 kDefaultMemHardMb);
+    space_manager_->SetMemoryBudgetLimits(soft_mb * 1024 * 1024,
+                                          hard_mb * 1024 * 1024);
+
     cdp_bridge_ = std::make_unique<AgentCdpBridge>(
         space_manager_,
         base::BindRepeating(
             &ChromeBrowserMainExtraPartsAgentKernel::OnCdpMessageOnUiThread,
-            base::Unretained(this)));
+            base::Unretained(this)),
+        base::BindRepeating(&ChromeBrowserMainExtraPartsAgentKernel::
+                                FailPendingCdpCallsForPageOnUiThread,
+                            base::Unretained(this)));
 
     space_manager_->SetPageDetachHook([this](const std::string& page_id) {
       FailPendingCdpCallsForPageOnUiThread(page_id);
       if (cdp_bridge_) {
         cdp_bridge_->Detach(page_id);
       }
+    });
+
+    space_manager_->SetPageBusyQueryHook([this](const std::string& page_id) {
+      return HasPendingCdpCallsForPageOnUiThread(page_id);
     });
 
     space_manager_->SetEventCallback([this](const std::string& event_name,
@@ -256,10 +383,13 @@ void ChromeBrowserMainExtraPartsAgentKernel::PostProfileInit(
   if (!uds_server_) {
     uds_server_ = std::make_unique<core::UdsPosixServer>(
         socket_path_.value(),
-        [this](const std::string& req) {
-          return HandleUdsRequestOnWorkerThread(req);
+        [this](uint64_t conn_id, int32_t peer_pid, const std::string& req) {
+          return HandleUdsRequestOnWorkerThread(conn_id, peer_pid, req);
         },
-        [this]() { return BuildReconnectReplayEventsOnWorkerThread(); });
+        [this]() { return BuildReconnectReplayEventsOnWorkerThread(); },
+        [this](uint64_t conn_id) {
+          HandleUdsDisconnectOnWorkerThread(conn_id);
+        });
 
     std::string err;
     if (!uds_server_->Start(&err)) {
@@ -279,6 +409,7 @@ void ChromeBrowserMainExtraPartsAgentKernel::PostMainMessageLoopRun() {
   if (space_manager_) {
     space_manager_->SetEventCallback({});
     space_manager_->SetPageDetachHook({});
+    space_manager_->SetPageBusyQueryHook({});
   }
   if (uds_server_) {
     uds_server_->Stop();
@@ -294,6 +425,8 @@ void ChromeBrowserMainExtraPartsAgentKernel::PostMainMessageLoopRun() {
 
 std::string
 ChromeBrowserMainExtraPartsAgentKernel::HandleUdsRequestOnWorkerThread(
+    uint64_t connection_id,
+    int32_t peer_pid,
     const std::string& request_json) {
   if (shutting_down_.load() || !ui_task_runner_) {
     return MakeErrorReply(0, "ERR_INTERNAL", "Browser kernel is shutting down");
@@ -305,12 +438,32 @@ ChromeBrowserMainExtraPartsAgentKernel::HandleUdsRequestOnWorkerThread(
       FROM_HERE,
       base::BindOnce(
           &ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread,
-          base::Unretained(this), request_json, promise));
+          base::Unretained(this), connection_id, peer_pid, request_json,
+          promise));
 
   if (future.wait_for(kUiDispatchTimeout) != std::future_status::ready) {
     return MakeErrorReply(0, "ERR_INTERNAL", "Kernel UI dispatch timed out");
   }
   return future.get();
+}
+
+void ChromeBrowserMainExtraPartsAgentKernel::HandleUdsDisconnectOnWorkerThread(
+    uint64_t connection_id) {
+  if (shutting_down_.load() || !ui_task_runner_) {
+    return;
+  }
+  ui_task_runner_->PostTask(
+      FROM_HERE,
+      base::BindOnce(
+          [](ChromeBrowserMainExtraPartsAgentKernel* self, uint64_t cid) {
+            if (!self->shutting_down_.load()) {
+              self->latched_agent_conns_.erase(cid);
+              if (self->space_manager_) {
+                self->space_manager_->OnConnectionDisconnected(cid);
+              }
+            }
+          },
+          base::Unretained(this), connection_id));
 }
 
 std::vector<std::string> ChromeBrowserMainExtraPartsAgentKernel::
@@ -355,6 +508,8 @@ std::vector<std::string> ChromeBrowserMainExtraPartsAgentKernel::
 }
 
 void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
+    uint64_t connection_id,
+    int32_t peer_pid,
     const std::string& request_json,
     std::shared_ptr<std::promise<std::string>> reply_promise) {
   if (shutting_down_.load() || !space_manager_) {
@@ -382,6 +537,32 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
   const base::DictValue& params =
       parsed->FindDict("params") ? *parsed->FindDict("params") : empty_params;
 
+  space_manager_->SweepExpiredAgents();
+
+  std::string caller_agent_id;
+  const bool is_latched_agent =
+      connection_id != 0 && latched_agent_conns_.contains(connection_id);
+  if (auto sess = space_manager_->FindAgentByConnection(connection_id);
+      sess.has_value()) {
+    caller_agent_id = sess->agent_id;
+    space_manager_->HeartbeatAgent(caller_agent_id);
+  } else if (!is_latched_agent) {
+    if (const std::string* caid = params.FindString("callerAgentId");
+        caid && !caid->empty()) {
+      caller_agent_id = *caid;
+      space_manager_->HeartbeatAgent(caller_agent_id);
+    }
+  }
+  const bool explicit_host =
+      !is_latched_agent && params.FindBool("fromHost").value_or(false);
+  const std::string* caller_role = params.FindString("callerRole");
+  const bool caller_marked_agent = caller_role && *caller_role == "agent";
+  const bool is_host =
+      explicit_host && !caller_marked_agent && caller_agent_id.empty();
+  const bool is_host_or_legacy =
+      is_host || (!is_latched_agent && !caller_marked_agent &&
+                  caller_agent_id.empty());
+
   if (method == "agent.capabilities") {
     base::ListValue features;
     features.Append("dual-mode-auth");
@@ -394,6 +575,10 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
     features.Append("windowless-daemon");
     features.Append("credential-payment-guard");
     features.Append("native-views-ui-bridge");
+    features.Append("multi-agent-waiting-room");
+    features.Append("exclusive-page-lease");
+    features.Append("persistent-ai-page-pool");
+    features.Append("cross-domain-host-approval");
 
     base::ListValue auth_modes;
     auth_modes.Append("shared");
@@ -412,6 +597,266 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
     res.Set("features", std::move(features));
     res.Set("authModes", std::move(auth_modes));
     res.Set("networkPolicies", std::move(net_policies));
+    reply_promise->set_value(MakeOkReply(id, std::move(res)));
+    return;
+  }
+
+  if (method == "agent.register") {
+    const std::string name =
+        params.FindString("agentName") ? *params.FindString("agentName") : "";
+    const std::string ctype = params.FindString("clientType")
+                                  ? *params.FindString("clientType")
+                                  : "mcp";
+    const int64_t ttl =
+        static_cast<int64_t>(params.FindDouble("leaseTtlMs").value_or(30000));
+    const std::string pref_id =
+        params.FindString("agentId") ? *params.FindString("agentId") : "";
+    const int32_t eff_pid =
+        peer_pid > 0 ? peer_pid : params.FindInt("peerPid").value_or(0);
+    if (connection_id != 0) {
+      latched_agent_conns_.insert(connection_id);
+    }
+    auto sess = space_manager_->RegisterAgent(name, ctype, connection_id,
+                                              eff_pid, ttl, pref_id);
+    reply_promise->set_value(MakeOkReply(id, AgentToDict(sess)));
+    return;
+  }
+
+  if (method == "agent.heartbeat") {
+    const std::string req_aid =
+        params.FindString("agentId") ? *params.FindString("agentId") : "";
+    if (is_latched_agent && !req_aid.empty() && req_aid != caller_agent_id) {
+      reply_promise->set_value(MakeErrorReply(
+          id, "ERR_HOST_ONLY_METHOD",
+          "AI agent cannot send heartbeat on behalf of another agent"));
+      return;
+    }
+    const std::string aid = !req_aid.empty() ? req_aid : caller_agent_id;
+    AgentSessionInfo sess;
+    auto st = space_manager_->HeartbeatAgent(aid, &sess);
+    if (!st.ok) {
+      reply_promise->set_value(MakeErrorReply(id, st.error_code, st.message));
+      return;
+    }
+    reply_promise->set_value(MakeOkReply(id, AgentToDict(sess)));
+    return;
+  }
+
+  if (method == "agent.unregister") {
+    const std::string req_aid =
+        params.FindString("agentId") ? *params.FindString("agentId") : "";
+    if (is_latched_agent && !req_aid.empty() && req_aid != caller_agent_id) {
+      reply_promise->set_value(MakeErrorReply(
+          id, "ERR_HOST_ONLY_METHOD",
+          "Only the host can forcibly unregister another AI agent"));
+      return;
+    }
+    const std::string aid = !req_aid.empty() ? req_aid : caller_agent_id;
+    std::vector<std::string> released;
+    auto st = space_manager_->UnregisterAgent(aid, &released);
+    if (!st.ok) {
+      reply_promise->set_value(MakeErrorReply(id, st.error_code, st.message));
+      return;
+    }
+    base::ListValue rel;
+    for (const auto& pid : released) rel.Append(pid);
+    base::DictValue res;
+    res.Set("unregistered", true);
+    res.Set("agentId", aid);
+    res.Set("releasedPages", std::move(rel));
+    reply_promise->set_value(MakeOkReply(id, std::move(res)));
+    return;
+  }
+
+  if (method == "agent.list") {
+    auto agents = space_manager_->ListAgents();
+    base::ListValue list;
+    int waiting_count = 0;
+    for (const auto& a : agents) {
+      if (a.state == "waiting") ++waiting_count;
+      if (!is_host && (!caller_agent_id.empty() || is_latched_agent) &&
+          a.agent_id != caller_agent_id) {
+        continue;
+      }
+      list.Append(AgentToDict(a));
+    }
+    base::DictValue res;
+    res.Set("agents", std::move(list));
+    res.Set("waitingCount", waiting_count);
+    res.Set("totalCount", static_cast<int>(agents.size()));
+    reply_promise->set_value(MakeOkReply(id, std::move(res)));
+    return;
+  }
+
+  if (method == "page.assign") {
+    if (!is_host_or_legacy) {
+      reply_promise->set_value(MakeErrorReply(
+          id, "ERR_HOST_ONLY_METHOD",
+          "page.assign is restricted to the host"));
+      return;
+    }
+    const std::string aid =
+        params.FindString("agentId") ? *params.FindString("agentId") : "";
+    const std::string pid =
+        params.FindString("pageId") ? *params.FindString("pageId") : "";
+    std::optional<bool> persist = params.FindBool("persistent");
+    std::optional<bool> auto_c = params.FindBool("autoClaim");
+    auto extra = ExtractStringList(params.FindList("allowedDomains"));
+
+    PageSnapshot page;
+    KernelOpResult st;
+    if (!pid.empty()) {
+      st = space_manager_->AssignPage(pid, aid, persist, auto_c, extra, &page);
+    } else if (std::optional<int> idx = params.FindInt("tabIndex");
+               idx.has_value()) {
+      content::WebContents* target_wc = nullptr;
+      for (const auto& t : space_manager_->ListNativeTabs()) {
+        if (t.tab_index == *idx) {
+          target_wc = t.web_contents.get();
+          break;
+        }
+      }
+      st = space_manager_->AssignNativeTab(target_wc, aid, persist, auto_c,
+                                           extra, &page);
+    } else {
+      st = space_manager_->AssignNativeTab(space_manager_->GetActiveNativeTab(),
+                                           aid, persist, auto_c, extra, &page);
+    }
+    if (!st.ok) {
+      reply_promise->set_value(MakeErrorReply(id, st.error_code, st.message));
+      return;
+    }
+    reply_promise->set_value(MakeOkReply(id, PageToDict(page)));
+    return;
+  }
+
+  if (method == "page.release") {
+    const std::string pid =
+        params.FindString("pageId") ? *params.FindString("pageId") : "";
+    std::optional<bool> keep_p = params.FindBool("keepPersistent");
+    PageSnapshot page;
+    auto st = space_manager_->ReleasePage(pid, caller_agent_id, is_host, keep_p,
+                                          &page);
+    if (!st.ok) {
+      reply_promise->set_value(MakeErrorReply(id, st.error_code, st.message));
+      return;
+    }
+    reply_promise->set_value(MakeOkReply(id, PageToDict(page)));
+    return;
+  }
+
+  if (method == "page.setPersistent") {
+    if (!is_host_or_legacy) {
+      reply_promise->set_value(MakeErrorReply(
+          id, "ERR_HOST_ONLY_METHOD",
+          "page.setPersistent is restricted to the host"));
+      return;
+    }
+    const std::string pid =
+        params.FindString("pageId") ? *params.FindString("pageId") : "";
+    const bool persist = params.FindBool("persistent").value_or(true);
+    const bool auto_c = params.FindBool("autoClaim").value_or(true);
+    auto extra = ExtractStringList(params.FindList("allowedDomains"));
+    PageSnapshot page;
+    KernelOpResult st;
+    if (!pid.empty()) {
+      st = space_manager_->SetPagePersistent(pid, persist, auto_c, extra, &page);
+    } else if (std::optional<int> idx = params.FindInt("tabIndex");
+               idx.has_value()) {
+      content::WebContents* target_wc = nullptr;
+      for (const auto& t : space_manager_->ListNativeTabs()) {
+        if (t.tab_index == *idx) {
+          target_wc = t.web_contents.get();
+          break;
+        }
+      }
+      st = space_manager_->SetNativeTabPersistent(target_wc, persist, auto_c,
+                                                  extra, &page);
+    } else {
+      st = space_manager_->SetNativeTabPersistent(
+          space_manager_->GetActiveNativeTab(), persist, auto_c, extra, &page);
+    }
+    if (!st.ok) {
+      reply_promise->set_value(MakeErrorReply(id, st.error_code, st.message));
+      return;
+    }
+    reply_promise->set_value(MakeOkReply(id, PageToDict(page)));
+    return;
+  }
+
+  if (method == "page.claim") {
+    const std::string aid =
+        !is_latched_agent && params.FindString("agentId")
+            ? *params.FindString("agentId")
+            : caller_agent_id;
+    std::optional<std::string> pref_pid;
+    if (const std::string* p = params.FindString("pageId"); p && !p->empty()) {
+      pref_pid = *p;
+    }
+    PageSnapshot page;
+    bool assigned = false;
+    auto st = space_manager_->ClaimPage(aid, pref_pid, &page, &assigned);
+    if (!st.ok) {
+      reply_promise->set_value(MakeErrorReply(id, st.error_code, st.message));
+      return;
+    }
+    base::DictValue res;
+    res.Set("assigned", assigned);
+    res.Set("waiting", !assigned);
+    if (assigned) {
+      res.Set("page", PageToDict(page));
+    } else {
+      res.Set("agentId", aid);
+      res.Set("message",
+              "Agent is in the Waiting Room; please assign a tab from the "
+              "Gador toolbar or Settings -> AI");
+    }
+    reply_promise->set_value(MakeOkReply(id, std::move(res)));
+    return;
+  }
+
+  if (method == "page.listPendingNavigations") {
+    std::optional<std::string> pid;
+    if (const std::string* p = params.FindString("pageId"); p && !p->empty()) {
+      pid = *p;
+    }
+    base::ListValue list;
+    for (const auto& req : space_manager_->ListPendingNavigations(pid)) {
+      if (!is_host && !caller_agent_id.empty() && req.agent_id != caller_agent_id) {
+        continue;
+      }
+      list.Append(PendingNavToDict(req));
+    }
+    base::DictValue res;
+    res.Set("requests", std::move(list));
+    reply_promise->set_value(MakeOkReply(id, std::move(res)));
+    return;
+  }
+
+  if (method == "page.approveNavigation") {
+    if (!is_host_or_legacy) {
+      reply_promise->set_value(MakeErrorReply(
+          id, "ERR_HOST_ONLY_METHOD",
+          "page.approveNavigation is restricted to the host"));
+      return;
+    }
+    const std::string req_id =
+        params.FindString("requestId") ? *params.FindString("requestId") : "";
+    const std::string decision = params.FindString("decision")
+                                     ? *params.FindString("decision")
+                                     : "allow_once";
+    const bool execute_now = params.FindBool("executeNow").value_or(true);
+    PendingNavApprovalInfo resolved;
+    auto st = space_manager_->ResolveNavigationApproval(req_id, decision,
+                                                        execute_now, &resolved);
+    if (!st.ok) {
+      reply_promise->set_value(MakeErrorReply(id, st.error_code, st.message));
+      return;
+    }
+    base::DictValue res;
+    res.Set("resolved", true);
+    res.Set("decision", decision);
+    res.Set("request", PendingNavToDict(resolved));
     reply_promise->set_value(MakeOkReply(id, std::move(res)));
     return;
   }
@@ -472,7 +917,7 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
                      v->FindInt("height").value_or(0));
     }
     PageSnapshot page;
-    auto st = space_manager_->OpenPage(sid, url, vp, &page);
+    auto st = space_manager_->OpenPage(sid, url, vp, &page, caller_agent_id);
     if (!st.ok) {
       reply_promise->set_value(MakeErrorReply(id, st.error_code, st.message));
       return;
@@ -487,7 +932,8 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
       sid = *s;
     }
     base::ListValue list;
-    for (const auto& p : space_manager_->ListPages(sid)) {
+    for (const auto& p :
+         space_manager_->ListPagesForCaller(sid, caller_agent_id, is_host)) {
       list.Append(PageToDict(p));
     }
     base::DictValue res;
@@ -499,7 +945,7 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
   if (method == "page.close") {
     const std::string pid =
         params.FindString("pageId") ? *params.FindString("pageId") : "";
-    auto st = space_manager_->ClosePage(pid);
+    auto st = space_manager_->ClosePage(pid, caller_agent_id, is_host);
     if (!st.ok) {
       reply_promise->set_value(MakeErrorReply(id, st.error_code, st.message));
       return;
@@ -550,7 +996,8 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
 
   if (method == "page.listNativeTabs") {
     base::ListValue list;
-    for (const auto& t : space_manager_->ListNativeTabs()) {
+    for (const auto& t :
+         space_manager_->ListNativeTabsForCaller(caller_agent_id, is_host)) {
       base::DictValue d;
       d.Set("tabIndex", t.tab_index);
       d.Set("url", t.url);
@@ -563,6 +1010,15 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
       if (!t.space_id.empty()) {
         d.Set("spaceId", t.space_id);
       }
+      d.Set("assignedAgentId", t.assigned_agent_id);
+      d.Set("assignedAgentName", t.assigned_agent_name);
+      d.Set("persistentOpen", t.persistent_open);
+      d.Set("autoClaim", t.auto_claim);
+      d.Set("lockedDomain", t.locked_domain);
+      base::ListValue adoms;
+      for (const auto& dom : t.allowed_domains) adoms.Append(dom);
+      d.Set("allowedDomains", std::move(adoms));
+      d.Set("pendingNavCount", static_cast<int>(t.pending_nav_count));
       d.Set("aiState", t.ai_state == TabAiState::kRunning
                            ? "AGENT_RUNNING"
                            : (t.ai_state == TabAiState::kPaused ? "USER_ACTIVE"
@@ -590,10 +1046,15 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
       target_wc = space_manager_->GetActiveNativeTab();
     }
     PageSnapshot page;
-    auto st = space_manager_->AttachNativeTab(sid, target_wc, &page);
+    auto st =
+        space_manager_->AttachNativeTab(sid, target_wc, &page, is_host);
     if (!st.ok) {
       reply_promise->set_value(MakeErrorReply(id, st.error_code, st.message));
       return;
+    }
+    if (!caller_agent_id.empty() && page.assigned_agent_id.empty()) {
+      space_manager_->AssignPage(page.page_id, caller_agent_id, std::nullopt,
+                                 std::nullopt, {}, &page);
     }
     reply_promise->set_value(MakeOkReply(id, PageToDict(page)));
     return;
@@ -604,8 +1065,14 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
         params.FindString("pageId") ? *params.FindString("pageId") : "";
     KernelOpResult st;
     if (!pid.empty()) {
-      st = space_manager_->DetachNativeTabByPageId(pid);
+      st = space_manager_->DetachNativeTabByPageId(pid, caller_agent_id,
+                                                   is_host);
     } else {
+      if (!is_host) {
+        reply_promise->set_value(MakeErrorReply(
+            id, "ERR_INVALID_PARAMS", "pageId is required for AI detachTab"));
+        return;
+      }
       st = space_manager_->DetachNativeTab(space_manager_->GetActiveNativeTab());
     }
     if (!st.ok) {
@@ -704,7 +1171,8 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
       return;
     }
 
-    auto auth = space_manager_->AuthorizeAgentMutation(pid);
+    auto auth = space_manager_->AuthorizeAgentPageAccess(pid, caller_agent_id,
+                                                         is_host);
     if (!auth.ok) {
       reply_promise->set_value(
           MakeErrorReply(id, auth.error_code, auth.message));
@@ -737,6 +1205,30 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
       return;
     }
 
+    // Enforce same-domain/subdomain navigation lock for AI agents:
+    // cross-domain redirects require explicit host approval.
+    const std::string nav_target =
+        core::ExtractNavigationTargetFromCdp(cdp_method, cdp_params_json);
+    if (!nav_target.empty() && !explicit_host) {
+      auto nav_st = space_manager_->CheckCrossDomainNavigation(
+          pid, caller_agent_id, explicit_host, nav_target, nullptr);
+      if (!nav_st.ok) {
+        reply_promise->set_value(
+            MakeErrorReply(id, nav_st.error_code, nav_st.message));
+        return;
+      }
+    }
+
+    const bool was_discarded =
+        (space_manager_->GetWebContentsByPageId(pid) == nullptr);
+    if (!space_manager_->EnsurePageAwake(pid)) {
+      reply_promise->set_value(MakeErrorReply(
+          id, "ERR_TARGET_OUT_OF_SCOPE",
+          "Failed to restore discarded Agent page before CDP dispatch"));
+      return;
+    }
+    space_manager_->NotePageActivity(pid);
+
     const int64_t cdp_id = next_cdp_id_++;
     base::DictValue cdp_req;
     cdp_req.Set("id", static_cast<int>(cdp_id));
@@ -754,6 +1246,42 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
     const std::string payload = SerializeJson(cdp_req);
     pending_cdp_calls_.emplace(cdp_id,
                                PendingCdpCall{id, pid, reply_promise});
+
+    if (was_discarded && ui_task_runner_) {
+      // Give the newly recreated offscreen WebContents a brief window to spin
+      // up its renderer and default JS execution context before dispatching
+      // the first CDP call, without blocking the UI thread.
+      ui_task_runner_->PostDelayedTask(
+          FROM_HERE,
+          base::BindOnce(
+              [](ChromeBrowserMainExtraPartsAgentKernel* self,
+                 int64_t pending_id, std::string page_id,
+                 std::string msg_payload) {
+                if (self->shutting_down_.load(std::memory_order_relaxed) ||
+                    !self->cdp_bridge_) {
+                  return;
+                }
+                auto it = self->pending_cdp_calls_.find(pending_id);
+                if (it == self->pending_cdp_calls_.end()) {
+                  return;
+                }
+                if (!self->cdp_bridge_->DispatchMessage(
+                        page_id, base::as_byte_span(msg_payload))) {
+                  auto req_id = it->second.rpc_id;
+                  auto prom = std::move(it->second.promise);
+                  self->pending_cdp_calls_.erase(it);
+                  if (prom) {
+                    prom->set_value(MakeErrorReply(
+                        req_id, "ERR_TARGET_OUT_OF_SCOPE",
+                        "Failed to attach in-process DevToolsAgentHost to "
+                        "target"));
+                  }
+                }
+              },
+              base::Unretained(this), cdp_id, pid, payload),
+          base::Milliseconds(700));
+      return;
+    }
 
     if (!cdp_bridge_->DispatchMessage(pid, base::as_byte_span(payload))) {
       pending_cdp_calls_.erase(cdp_id);
@@ -820,7 +1348,22 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
       }
     }
     if (const std::string* wp = params.FindString("webrtcPolicy")) {
+      if (!NetworkTunnelProvider::IsValidWebRtcPolicy(*wp)) {
+        reply_promise->set_value(MakeErrorReply(
+            id, "ERR_INVALID_PARAMS",
+            "Invalid webrtcPolicy (expected disable_non_proxied_udp, "
+            "default_public_interface_only, "
+            "default_public_and_private_interfaces, or default)"));
+        return;
+      }
       cfg.webrtc_policy = *wp;
+    }
+    if (cfg.mode == RouteMode::kStrictTunnel &&
+        cfg.webrtc_policy != "disable_non_proxied_udp") {
+      reply_promise->set_value(MakeErrorReply(
+          id, "ERR_INVALID_PARAMS",
+          "strict_tunnel mode requires webrtcPolicy=disable_non_proxied_udp"));
+      return;
     }
     if (const std::string* v6 = params.FindString("ipv6Policy")) {
       if (*v6 != "disable" && *v6 != "prefer_ipv4" && *v6 != "auto") {
@@ -839,6 +1382,20 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
           id, "ERR_INVALID_PARAMS",
           "strict_tunnel mode requires a non-empty endpoint"));
       return;
+    }
+
+    // Apply live WebRTC IP handling policy to the target profile so explicit
+    // opt-in (e.g. default_public_interface_only for direct video meetings)
+    // or strict anti-leak (disable_non_proxied_udp) takes effect immediately.
+    if (cfg.scope == "browser" && profile_) {
+      NetworkTunnelProvider::ApplyWebRtcPolicyToProfile(profile_,
+                                                        cfg.webrtc_policy);
+    } else if (cfg.scope.rfind("space:", 0) == 0 && space_manager_) {
+      if (Profile* space_profile =
+              space_manager_->GetProfileForSpace(cfg.scope.substr(6))) {
+        NetworkTunnelProvider::ApplyWebRtcPolicyToProfile(space_profile,
+                                                          cfg.webrtc_policy);
+      }
     }
 
     auto statuses = network_tunnel_provider_->GetStatus(cfg.scope);
@@ -1044,6 +1601,10 @@ void ChromeBrowserMainExtraPartsAgentKernel::OnCdpMessageOnUiThread(
     }
     PendingCdpCall pending = std::move(it->second);
     pending_cdp_calls_.erase(it);
+    // A CDP call returning means the page was in use just now.
+    if (space_manager_) {
+      space_manager_->NotePageActivity(page_id);
+    }
 
     if (const base::DictValue* err = parsed->FindDict("error")) {
       const std::string msg =
@@ -1084,6 +1645,16 @@ void ChromeBrowserMainExtraPartsAgentKernel::
       ++it;
     }
   }
+}
+
+bool ChromeBrowserMainExtraPartsAgentKernel::
+    HasPendingCdpCallsForPageOnUiThread(const std::string& page_id) const {
+  for (const auto& [cdp_id, pending] : pending_cdp_calls_) {
+    if (pending.page_id == page_id) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void ChromeBrowserMainExtraPartsAgentKernel::FailAllPendingCdpCallsOnUiThread() {

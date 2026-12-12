@@ -56,7 +56,7 @@ description: Control the gador Chromium kernel over its 0600 Unix Domain Socket 
 ## 5. 独立 VPN 与防系统网络干扰（仅限 VPN 开放 AI 修改 + 修改前强制备份）
 
 当任务需要受控网络出口、避免宿主机代理/系统网络波动影响时，使用：
-- `network.setTunnel`：支持 `mode` 为 `"strict_tunnel"`、`"direct_only"`、`"custom"`；内核会自动禁用 OS 系统代理同步，并强制 WebRTC 策略 `disable_non_proxied_udp`。同时支持 IPv6 优化策略 `ipv6Policy`（默认 `"disable"` 正常情况不开启 IPv6，避免半残 IPv6 卡顿与旁路泄漏；有需要时可按需切为 `"prefer_ipv4"` 或 `"auto"` 开启完整 IPv6 解析）。
+- `network.setTunnel`：支持 `mode` 为 `"strict_tunnel"`、`"direct_only"`、`"custom"`；内核会自动禁用 OS 系统代理同步，并默认强制 WebRTC 防泄漏策略 `disable_non_proxied_udp`（`strict_tunnel` 模式下不可放宽；在 `direct_only` / `custom` 模式下若用户明确授权音视频会议直连，可按需切为 `default_public_interface_only`、`default_public_and_private_interfaces` 或 `default` 并立即对目标 Profile 生效）。同时支持 IPv6 优化策略 `ipv6Policy`（默认 `"disable"` 正常情况不开启 IPv6，避免半残 IPv6 卡顿与旁路泄漏；有需要时可按需切为 `"prefer_ipv4"` 或 `"auto"` 开启完整 IPv6 解析）。
 - `network.getStatus`：查询当前 `browser` 全局或 `space:<spaceId>` 隧道健康状态与 `ipv6Policy`。
 
 **VPN 开放接口与强制备份规则（极其重要）：**
@@ -112,7 +112,27 @@ Gador 将 **隐私与指纹防护** 设计为独立可插拔模块 `privacy-shie
 - **MCP 工具 / 资源 / Prompt**：`media_watch_get`、`media_watch_set`、`media_inspect`、`media_watch_digest`、`media_control`；资源 `gador://media-watch`；Prompt `watch_video_stream`。
 - **CLI 与 HTTP**：`gador-ctl media get|set|inspect|digest|control`；`GET/POST http://127.0.0.1:43118/api/media-watch`。
 
-## 8. 标准错误码速查
+## 8. 多 Agent 等待区、独占页面分配、持续开放与跨域名宿主审批
+
+当多个 AI Agent（如 OpenCode、Antigravity、Claude Code、Codex）同时连接 Gador 时，遵循严格的「等待区 → 宿主手动分配 / 持续开放 → 独占防探测 → 同域锁定」模型：
+
+1. **统一等待区与防意外退出回收**：
+   - `agent.register`：Agent 连接后进入统一等待区（自动绑定 UDS 连接与 `SO_PEERCRED` PID），通过 `agent.heartbeat` 续租；
+   - `agent.unregister`：正常退出时主动释放租约；若发生进程崩溃/断连/心跳超时，内核通过 UDS 断连监听 + PID 存活探测 + 租约 TTL 自动回收页面，杜绝死锁；
+   - `agent.list`：查看等待区与在线 Agent（其他 Agent 的私有页面归属对同级 Agent 不可见）。
+2. **独占分配与禁止跨 Agent 探测**：
+   - `page.assign`（宿主接口）：将指定页面/原生标签页独占分配给某个等待区 Agent，并在浏览器工具栏与标签页上直接标注接管 AI 名称；
+   - 分配完成后，其他 AI 无法在 `page.list` / `page.listNativeTabs` 中探测该页面，强行操作将返回 `ERR_PAGE_LOCKED_BY_OTHER_AGENT`；
+   - `page.release`：持有该页面的 AI 或宿主释放租约后，页面才允许重新探测或改派。
+3. **允许 AI 一直使用的持续开放接口**：
+   - `page.setPersistent`（宿主接口）：将指定标签页/页面设为「持续开放（`persistentOpen: true`）」，跨任务与跨会话保持打开不关闭；
+   - `page.claim`（AI 接口，MCP 工具 `page_claim` / `agent_status` / `page_release`）：领取已分配给自己的页面，或独占领用未占用的持续开放 AI 页面；尚未分配时停留在等待区，禁止 AI 直接附着用户普通个人标签页（`ERR_HOST_ASSIGNMENT_REQUIRED`）。
+4. **同域名/子域名跳转与跨站宿主授权**：
+   - AI 在已开放页面内允许同主域名与子域名跳转（如 `docs.example.com` ↔ `api.example.com`）；
+   - 试图主动跳转到不同主域名时会被内核拦截并返回 `ERR_CROSS_DOMAIN_REQUIRES_HOST_APPROVAL`，同时推送审批请求至工具栏与 `chrome://settings/#gador-ai`；
+   - 宿主通过 `page.listPendingNavigations` 查看并通过 `page.approveNavigation` 选择 `allow_once` / `allow_domain` / `deny`。
+
+## 9. 标准错误码速查
 
 - `ERR_INVALID_PARAMS`：参数非法（如对 `shared` 空间设置独立隧道）
 - `ERR_METHOD_NOT_FOUND`：方法不存在
@@ -123,6 +143,11 @@ Gador 将 **隐私与指纹防护** 设计为独立可插拔模块 `privacy-shie
 - `ERR_DOMAIN_DENIED`：命中内部存储/敏感 CDP/本地域名安全黑名单（如 `chrome://password-manager`、`chrome://settings/payments`、`file://`、`Autofill.*`）
 - `ERR_TUNNEL_DISCONNECTED_FAIL_CLOSED`：VPN 断开触发 Fail-Closed 保护
 - `ERR_DIALOG_NOT_OPEN`：当前无待处理的 JS 对话框
+- `ERR_AGENT_NOT_FOUND`：指定的 Agent 会话不存在或已断开
+- `ERR_PAGE_LOCKED_BY_OTHER_AGENT`：目标页面已由宿主独占分配给其他 AI，禁止探测或操作直至释放
+- `ERR_HOST_ASSIGNMENT_REQUIRED`：普通个人标签页默认禁止 AI 直接附着，需宿主在工具栏或设置页手动分配或设为持续开放
+- `ERR_HOST_ONLY_METHOD`：仅宿主可调用的管理接口（如 `page.assign`、`page.setPersistent`、`page.approveNavigation`、踢出其他 Agent），已注册 AI 连接不可越权调用或伪造 `fromHost`
+- `ERR_CROSS_DOMAIN_REQUIRES_HOST_APPROVAL`：AI 试图跨主域名跳转，已挂起等待宿主审批
 - `ERR_INTERNAL`：内核内部异常
 
 > 扩展参考文档：

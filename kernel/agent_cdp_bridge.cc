@@ -9,8 +9,11 @@
 namespace agent_kernel {
 
 AgentCdpBridge::AgentCdpBridge(AgentSpaceManager* manager,
-                               MessageCallback on_message)
-    : manager_(manager), on_message_(std::move(on_message)) {}
+                               MessageCallback on_message,
+                               CloseCallback on_closed)
+    : manager_(manager),
+      on_message_(std::move(on_message)),
+      on_closed_(std::move(on_closed)) {}
 
 AgentCdpBridge::~AgentCdpBridge() {
   for (auto& [page_id, host] : attached_) {
@@ -26,6 +29,10 @@ bool AgentCdpBridge::EnsureAttached(const std::string& page_id) {
     return true;
   }
   content::WebContents* wc = manager_->GetWebContentsByPageId(page_id);
+  if (!wc && manager_->EnsurePageAwake(page_id)) {
+    // The page was idle-discarded: wake it before giving up on the attach.
+    wc = manager_->GetWebContentsByPageId(page_id);
+  }
   if (!wc || !manager_->IsAgentOwnedWebContents(wc)) {
     return false;
   }
@@ -78,7 +85,11 @@ void AgentCdpBridge::DispatchProtocolMessage(
 void AgentCdpBridge::AgentHostClosed(content::DevToolsAgentHost* agent_host) {
   for (auto it = attached_.begin(); it != attached_.end(); ++it) {
     if (it->second.get() == agent_host) {
+      std::string closed_page_id = it->first;
       attached_.erase(it);
+      if (on_closed_) {
+        on_closed_.Run(closed_page_id);
+      }
       return;
     }
   }

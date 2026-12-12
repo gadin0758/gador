@@ -6,6 +6,7 @@
 #include <future>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -65,16 +66,22 @@ class ChromeBrowserMainExtraPartsAgentKernel
   };
 
   // Called on POSIX UDS worker thread; bridges cleanly to Chromium UI thread.
-  std::string HandleUdsRequestOnWorkerThread(const std::string& request_json);
+  std::string HandleUdsRequestOnWorkerThread(uint64_t connection_id,
+                                             int32_t peer_pid,
+                                             const std::string& request_json);
+  void HandleUdsDisconnectOnWorkerThread(uint64_t connection_id);
   std::vector<std::string> BuildReconnectReplayEventsOnWorkerThread();
 
   // Executed strictly on Chromium UI thread.
   void DispatchRequestOnUiThread(
+      uint64_t connection_id,
+      int32_t peer_pid,
       const std::string& request_json,
       std::shared_ptr<std::promise<std::string>> reply_promise);
   void OnCdpMessageOnUiThread(const std::string& page_id,
                               base::span<const uint8_t> payload);
   void FailPendingCdpCallsForPageOnUiThread(const std::string& page_id);
+  bool HasPendingCdpCallsForPageOnUiThread(const std::string& page_id) const;
   void FailAllPendingCdpCallsOnUiThread();
 
   base::FilePath socket_path_;
@@ -92,6 +99,7 @@ class ChromeBrowserMainExtraPartsAgentKernel
 
   int64_t next_cdp_id_ = 1;
   std::map<int64_t, PendingCdpCall> pending_cdp_calls_;
+  std::set<uint64_t> latched_agent_conns_;
 };
 
 }  // namespace agent_kernel

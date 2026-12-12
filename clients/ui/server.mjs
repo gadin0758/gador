@@ -67,6 +67,10 @@ const MIME_TYPES = {
 
 const ALLOWED_RPC_METHODS = new Set([
   "agent.capabilities",
+  "agent.register",
+  "agent.heartbeat",
+  "agent.unregister",
+  "agent.list",
   "space.create",
   "space.list",
   "space.close",
@@ -79,6 +83,12 @@ const ALLOWED_RPC_METHODS = new Set([
   "page.attachActiveTab",
   "page.detachTab",
   "page.focusTab",
+  "page.assign",
+  "page.release",
+  "page.setPersistent",
+  "page.claim",
+  "page.listPendingNavigations",
+  "page.approveNavigation",
   "takeover.request",
   "takeover.release",
   "dialog.handle",
@@ -100,6 +110,7 @@ const ALLOWED_NATIVE_USER_URLS = new Set([
   "chrome://settings/addresses",
   "chrome://extensions",
   "chrome://extensions/shortcuts",
+  "chrome://settings/#gador-modules",
   "chrome://downloads",
   "chrome://settings/downloads",
   "chrome://bookmarks",
@@ -310,11 +321,24 @@ async function readJsonBody(req, maxBytes = 1024 * 1024) {
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
-    if (total > maxBytes) throw new Error("Request body too large");
+    if (total > maxBytes) {
+      const err = new Error("Request body too large");
+      err.status = 413;
+      err.code = "ERR_PAYLOAD_TOO_LARGE";
+      throw err;
+    }
     chunks.push(chunk);
   }
   const text = Buffer.concat(chunks).toString("utf8");
-  return text ? JSON.parse(text) : {};
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    const err = new Error("Malformed JSON request body");
+    err.status = 400;
+    err.code = "ERR_INVALID_PARAMS";
+    throw err;
+  }
 }
 
 export async function startGadorUiServer({
@@ -451,14 +475,22 @@ export async function startGadorUiServer({
       }
     }
 
-    // 3. Restrict privileged host/module-lifecycle endpoints from arbitrary third-party chrome-extension:// origins
+    // 3. Restrict privileged host/module-lifecycle/network/settings-mutation endpoints from third-party chrome-extension:// origins
+    const isExtensionMutating =
+      isExtensionOrigin &&
+      (req.method === "POST" || req.method === "DELETE" || req.method === "PUT") &&
+      (url.pathname.startsWith("/api/vpn") ||
+        url.pathname.startsWith("/api/media-watch") ||
+        url.pathname.startsWith("/api/privacy-shield") ||
+        url.pathname.startsWith("/api/modules"));
     const isPrivilegedEndpoint =
       url.pathname === "/api/user/open-native" ||
       url.pathname.startsWith("/api/modules/auth") ||
       (url.pathname.startsWith("/api/modules/") &&
         (url.pathname.endsWith("/install") ||
           url.pathname.endsWith("/install-challenge") ||
-          url.pathname.endsWith("/uninstall")));
+          url.pathname.endsWith("/uninstall"))) ||
+      isExtensionMutating;
     if (isExtensionOrigin && isPrivilegedEndpoint) {
       sendJson(res, 403, {
         ok: false,
@@ -961,11 +993,13 @@ export async function startGadorUiServer({
 
       if (req.method === "GET" && url.pathname === "/api/state") {
         await ensureConnected();
-        const [capabilities, spacesRes, pagesRes, networkRes] = await Promise.all([
+        const [capabilities, spacesRes, pagesRes, networkRes, agentsRes, navRes] = await Promise.all([
           client.capabilities(),
           client.listSpaces(),
-          client.listPages(),
+          client.call("page.list", { fromHost: true }),
           client.getNetworkStatus(),
+          client.call("agent.list", { fromHost: true }).catch(() => ({ agents: [], waitingCount: 0 })),
+          client.call("page.listPendingNavigations", { fromHost: true }).catch(() => ({ requests: [] })),
         ]);
         sendJson(res, 200, {
           connected: true,
@@ -974,6 +1008,9 @@ export async function startGadorUiServer({
           spaces: spacesRes.spaces || [],
           pages: pagesRes.pages || [],
           routes: networkRes.routes || [],
+          agents: agentsRes.agents || [],
+          waitingAgentCount: agentsRes.waitingCount || 0,
+          pendingNavigations: navRes.requests || [],
         });
         return;
       }
@@ -988,6 +1025,24 @@ export async function startGadorUiServer({
           });
           return;
         }
+        // Third-party chrome-extension:// origins must NEVER invoke Host-level
+        // allocation, cross-domain approval, CDP, or tunnel mutation RPCs!
+        const EXTENSION_ALLOWED_RPCS = new Set([
+          "takeover.request",
+          "takeover.release",
+          "page.attachView",
+          "page.detachView",
+          "page.focusTab",
+          "ui.getAppearance",
+        ]);
+        if (isExtensionOrigin && !EXTENSION_ALLOWED_RPCS.has(body.method)) {
+          sendJson(res, 403, {
+            ok: false,
+            code: "ERR_FORBIDDEN_EXTENSION_ORIGIN",
+            error: `RPC method ${body.method} cannot be called from chrome-extension:// origins`,
+          });
+          return;
+        }
         if (body.method === "network.setTunnel" && followHostProxy) {
           // User explicitly switched to a custom/strict/direct tunnel -> disable host-proxy following
           followHostProxy = false;
@@ -996,7 +1051,8 @@ export async function startGadorUiServer({
             hostProxyTimer = null;
           }
         }
-        const result = await client.call(body.method, body.params || {});
+        const rpcParams = { ...(body.params || {}), fromHost: !isExtensionOrigin };
+        const result = await client.call(body.method, rpcParams);
         sendJson(res, 200, { ok: true, result });
         return;
       }
@@ -1172,7 +1228,8 @@ export async function startGadorUiServer({
       });
       fs.createReadStream(filePath).pipe(res);
     } catch (err) {
-      sendJson(res, 500, {
+      const status = Number.isInteger(err?.status) ? err.status : 500;
+      sendJson(res, status, {
         ok: false,
         code: err.code || "ERR_INTERNAL",
         error: err.message || "Internal error",

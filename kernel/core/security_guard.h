@@ -3,6 +3,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace agent_kernel::core {
 
@@ -40,6 +41,26 @@ SecurityDecision CheckCdpPolicy(std::string_view cdp_method,
                                 std::string_view cdp_params_json,
                                 std::string_view current_page_url,
                                 bool password_field_focused);
+
+// Extracts normalized lowercase host from an HTTP(S)/WS(S) URL (without port).
+std::string ExtractUrlHost(std::string_view raw_url);
+
+// Extracts the registrable domain (eTLD+1) from a host, handling localhost,
+// IPv4/IPv6 literals, and common multi-part public suffixes (.com.cn, .co.uk, etc.).
+std::string ExtractRegistrableDomain(std::string_view host);
+
+// Returns true when target_url stays on the same domain or subdomain as
+// current_url (or matches one of extra_allowed_domains approved by the host).
+// Blank/initial URLs (empty or about:blank) are always allowed.
+bool IsSameSiteOrSubdomain(
+    std::string_view current_url,
+    std::string_view target_url,
+    const std::vector<std::string>& extra_allowed_domains = {});
+
+// Extracts an explicit navigation target URL from a CDP command when present
+// (Page.navigate url, or JS location.href/assign/replace/window.open redirects).
+std::string ExtractNavigationTargetFromCdp(std::string_view cdp_method,
+                                           std::string_view cdp_params_json);
 
 }  // namespace agent_kernel::core
 

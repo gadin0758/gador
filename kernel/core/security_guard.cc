@@ -399,4 +399,202 @@ SecurityDecision CheckCdpPolicy(std::string_view cdp_method,
   return {};
 }
 
+std::string ExtractUrlHost(std::string_view raw_url) {
+  std::string url = NormalizeUrlForPolicy(raw_url);
+  if (url.empty() || url == "about:blank") {
+    return "";
+  }
+  while (StartsWith(url, "view-source:")) {
+    url.erase(0, 12);
+  }
+  size_t host_start = 0;
+  if (StartsWith(url, "//")) {
+    // Handle protocol-relative URLs (e.g. "//evil.com/path") so they cannot
+    // bypass same-site/subdomain navigation checks.
+    host_start = 2;
+  } else {
+    size_t scheme_pos = url.find("://");
+    if (scheme_pos == std::string::npos) {
+      return "";
+    }
+    host_start = scheme_pos + 3;
+  }
+  size_t host_end = url.find_first_of("/?#", host_start);
+  std::string authority =
+      (host_end == std::string::npos)
+          ? url.substr(host_start)
+          : url.substr(host_start, host_end - host_start);
+  // Strip userinfo@ if present.
+  if (size_t at = authority.rfind('@'); at != std::string::npos) {
+    authority = authority.substr(at + 1);
+  }
+  if (authority.empty()) {
+    return "";
+  }
+  // IPv6 literal [::1]:8080
+  if (authority.front() == '[') {
+    size_t close = authority.find(']');
+    if (close != std::string::npos) {
+      return authority.substr(0, close + 1);
+    }
+    return authority;
+  }
+  // Strip :port
+  if (size_t colon = authority.find(':'); colon != std::string::npos) {
+    authority = authority.substr(0, colon);
+  }
+  while (!authority.empty() && authority.back() == '.') {
+    authority.pop_back();
+  }
+  return authority;
+}
+
+std::string ExtractRegistrableDomain(std::string_view raw_host) {
+  std::string host = ToLowerTrimmed(raw_host);
+  while (!host.empty() && host.back() == '.') {
+    host.pop_back();
+  }
+  if (host.empty() || host == "localhost") {
+    return host;
+  }
+  if (host.front() == '[') {
+    return host;
+  }
+  // IPv4 literal check (digits and dots only)
+  bool all_ipv4_chars = true;
+  for (char c : host) {
+    if (!std::isdigit(static_cast<unsigned char>(c)) && c != '.') {
+      all_ipv4_chars = false;
+      break;
+    }
+  }
+  if (all_ipv4_chars) {
+    return host;
+  }
+
+  std::vector<std::string_view> labels;
+  size_t start = 0;
+  while (start < host.size()) {
+    size_t dot = host.find('.', start);
+    if (dot == std::string::npos) {
+      labels.push_back(std::string_view(host).substr(start));
+      break;
+    }
+    labels.push_back(std::string_view(host).substr(start, dot - start));
+    start = dot + 1;
+  }
+  if (labels.size() <= 2) {
+    return host;
+  }
+
+  std::string last2 =
+      std::string(labels[labels.size() - 2]) + "." + std::string(labels.back());
+  static constexpr std::array<std::string_view, 18> kMultiPartTlds = {
+      "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+      "co.uk",  "org.uk", "ac.uk",  "gov.uk", "co.jp",  "ne.jp",
+      "or.jp",  "com.hk", "com.tw", "com.au", "co.kr",  "com.sg",
+  };
+  bool is_multi = false;
+  for (std::string_view s : kMultiPartTlds) {
+    if (last2 == s) {
+      is_multi = true;
+      break;
+    }
+  }
+  if (is_multi && labels.size() >= 3) {
+    return std::string(labels[labels.size() - 3]) + "." + last2;
+  }
+  return last2;
+}
+
+bool IsSameSiteOrSubdomain(
+    std::string_view current_url,
+    std::string_view target_url,
+    const std::vector<std::string>& extra_allowed_domains) {
+  const std::string cur_host = ExtractUrlHost(current_url);
+  const std::string tgt_host = ExtractUrlHost(target_url);
+  if (cur_host.empty() || tgt_host.empty()) {
+    return true;
+  }
+  const std::string cur_dom = ExtractRegistrableDomain(cur_host);
+  const std::string tgt_dom = ExtractRegistrableDomain(tgt_host);
+  if (cur_dom.empty() || tgt_dom.empty() || cur_dom == tgt_dom) {
+    return true;
+  }
+  for (const auto& allowed : extra_allowed_domains) {
+    std::string norm = ExtractRegistrableDomain(allowed);
+    if (!norm.empty() && (norm == tgt_dom || tgt_host == allowed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string ExtractNavigationTargetFromCdp(std::string_view cdp_method,
+                                           std::string_view cdp_params_json) {
+  if (cdp_method == "Page.navigate") {
+    return ExtractJsonStringField(cdp_params_json, "url");
+  }
+  if (cdp_method == "Runtime.evaluate" ||
+      cdp_method == "Runtime.callFunctionOn") {
+    std::string expr = ExtractJsonStringField(cdp_params_json, "expression");
+    if (expr.empty()) {
+      expr = ExtractJsonStringField(cdp_params_json, "functionDeclaration");
+    }
+    if (expr.empty()) {
+      return "";
+    }
+    std::string decoded = DecodeJsonEscapes(expr);
+    std::string lower = ToLowerTrimmed(decoded);
+    std::string compact = NormalizePayloadForSensitiveCheck(decoded);
+    bool has_nav_sink =
+        compact.find("location.href") != std::string::npos ||
+        compact.find("location.assign") != std::string::npos ||
+        compact.find("location.replace") != std::string::npos ||
+        compact.find("window.location") != std::string::npos ||
+        compact.find("document.location") != std::string::npos ||
+        compact.find("top.location") != std::string::npos ||
+        compact.find("self.location") != std::string::npos ||
+        compact.find("parent.location") != std::string::npos ||
+        compact.find("globalthis.location") != std::string::npos ||
+        compact.find("location=") != std::string::npos ||
+        compact.find("window.open") != std::string::npos ||
+        compact.find("http-equiv=refresh") != std::string::npos;
+    if (!has_nav_sink) {
+      return "";
+    }
+    // Search case-insensitively on lowercased decoded expression so
+    // "HTTPS://EVIL.COM" or "//evil.com" cannot bypass detection.
+    size_t pos = lower.find("https://");
+    if (pos == std::string::npos) {
+      pos = lower.find("http://");
+    }
+    if (pos == std::string::npos) {
+      // Check quoted protocol-relative URLs like "//evil.com/path"
+      for (const char* pat : {"\"//", "'//", "`//"}) {
+        size_t qpos = lower.find(pat);
+        if (qpos != std::string::npos) {
+          pos = qpos + 1;
+          break;
+        }
+      }
+    }
+    if (pos == std::string::npos) {
+      return "";
+    }
+    size_t end = pos;
+    while (end < lower.size()) {
+      char c = lower[end];
+      if (c == '\'' || c == '"' || c == '`' || c == ')' || c == ';' ||
+          c == '<' || c == '>' ||
+          std::isspace(static_cast<unsigned char>(c))) {
+        break;
+      }
+      ++end;
+    }
+    return lower.substr(pos, end - pos);
+  }
+  return "";
+}
+
 }  // namespace agent_kernel::core

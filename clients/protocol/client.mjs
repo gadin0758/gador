@@ -47,7 +47,7 @@ export class AgentKernelClient extends EventEmitter {
 
   constructor({
     socketPath,
-    timeoutMs = 15000,
+    timeoutMs = 25000,
     autoReconnect = false,
     beforeReconnect = null,
   } = {}) {
@@ -228,6 +228,36 @@ export class AgentKernelClient extends EventEmitter {
   // Convenience typed methods matching clients/protocol/schema.json
   capabilities() {
     return this.call("agent.capabilities");
+  }
+  registerAgent(params = {}) {
+    return this.call("agent.register", params);
+  }
+  heartbeatAgent(agentId = undefined) {
+    return this.call("agent.heartbeat", agentId ? { agentId } : {});
+  }
+  unregisterAgent(agentId = undefined) {
+    return this.call("agent.unregister", agentId ? { agentId } : {});
+  }
+  listAgents(params = {}) {
+    return this.call("agent.list", params);
+  }
+  assignPage(params) {
+    return this.call("page.assign", params);
+  }
+  releasePage(pageId, params = {}) {
+    return this.call("page.release", { pageId, ...params });
+  }
+  setPagePersistent(params) {
+    return this.call("page.setPersistent", params);
+  }
+  claimPage(params = {}) {
+    return this.call("page.claim", params);
+  }
+  listPendingNavigations(pageId = undefined) {
+    return this.call("page.listPendingNavigations", pageId ? { pageId } : {});
+  }
+  approveNavigation(requestId, decision = "allow_once", executeNow = true) {
+    return this.call("page.approveNavigation", { requestId, decision, executeNow });
   }
   createSpace(params) {
     return this.call("space.create", params);

@@ -353,3 +353,34 @@ test("MCP Server Deferred Connect Gate: initialize succeeds before kernel starts
   assert.equal(caps.isError, false);
   assert.equal(JSON.parse(caps.content[0].text).protocolVersion, "0.1.0");
 });
+
+test("MCP Server Lazy Boot Gate: bare initialize/tools/list MUST NOT spawn a headless daemon locking profile", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gador-mcp-lazy-"));
+  const socketPath = path.join(tmpDir, "nonexistent.sock");
+
+  // Even WITHOUT GADOR_MCP_NO_AUTOBOOT, startup handshake must not spawn any browser process.
+  const mcp = createMcpStdioHarness(socketPath, {
+    XDG_CONFIG_HOME: path.join(tmpDir, "cfg"),
+  });
+  t.after(async () => {
+    await mcp.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const init = await mcp.request("initialize", {
+    protocolVersion: "2024-11-05",
+    clientInfo: { name: "lazy-boot-test", version: "1.0.0" },
+    capabilities: {},
+  });
+  assert.equal(init.serverInfo.name, "gador-mcp");
+  const { tools } = await mcp.request("tools/list");
+  assert.ok(tools.length > 10);
+
+  // Give any accidental eager boot 400ms to manifest
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(
+    fs.existsSync(socketPath),
+    false,
+    "Bare MCP startup MUST NOT auto-spawn a headless daemon before a browser tool is called"
+  );
+});

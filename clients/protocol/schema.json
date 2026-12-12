@@ -21,12 +21,23 @@
     "ERR_DOMAIN_DENIED",
     "ERR_TUNNEL_DISCONNECTED_FAIL_CLOSED",
     "ERR_DIALOG_NOT_OPEN",
+    "ERR_AGENT_NOT_FOUND",
+    "ERR_PAGE_LOCKED_BY_OTHER_AGENT",
+    "ERR_HOST_ASSIGNMENT_REQUIRED",
+    "ERR_HOST_ONLY_METHOD",
+    "ERR_CROSS_DOMAIN_REQUIRES_HOST_APPROVAL",
     "ERR_INTERNAL"
   ],
   "enums": {
     "AuthMode": ["shared", "private"],
     "ControlState": ["AGENT_RUNNING", "USER_OBSERVING", "USER_ACTIVE"],
     "RouteMode": ["strict_tunnel", "direct_only", "custom"],
+    "WebRtcPolicy": [
+      "disable_non_proxied_udp",
+      "default_public_interface_only",
+      "default_public_and_private_interfaces",
+      "default"
+    ],
     "IPv6Policy": ["disable", "prefer_ipv4", "auto"],
     "DialogType": ["alert", "confirm", "prompt", "beforeunload"],
     "RuntimeMode": ["desktop", "daemon"]
@@ -44,6 +55,79 @@
         "authModes": ["shared", "private"],
         "networkPolicies": ["strict_tunnel", "direct_only", "custom"]
       }
+    },
+    "agent.register": {
+      "description": "Register an AI agent session into the unified Waiting Room (bound to UDS connection and peer PID for crash-safe automatic lease release).",
+      "params": {
+        "agentName": "string?",
+        "clientType": "string?",
+        "leaseTtlMs": "number?",
+        "agentId": "string?"
+      },
+      "result": {
+        "agentId": "string",
+        "agentName": "string",
+        "state": "string",
+        "leaseTtlMs": "number"
+      }
+    },
+    "agent.heartbeat": {
+      "description": "Renew an AI agent session lease so its assigned pages stay active.",
+      "params": { "agentId": "string?" },
+      "result": { "agentId": "string", "state": "string", "lastHeartbeatMs": "number" }
+    },
+    "agent.unregister": {
+      "description": "Cleanly exit an AI agent session and immediately release all exclusively leased pages back to the host or persistent AI pool.",
+      "params": { "agentId": "string?" },
+      "result": { "unregistered": "boolean", "agentId": "string", "releasedPages": "string[]" }
+    },
+    "agent.list": {
+      "description": "List connected AI agents in the Waiting Room and active assignments (other agents' private assignments remain hidden from peer agents).",
+      "params": {},
+      "result": { "agents": "AgentSession[]", "waitingCount": "number", "totalCount": "number" }
+    },
+    "page.assign": {
+      "description": "Host-side manual allocation: exclusively assign a page or native tab to a specific waiting/connected AI agent, hiding it from all other AI agents until released.",
+      "params": {
+        "pageId": "string?",
+        "tabIndex": "number?",
+        "agentId": "string",
+        "persistent": "boolean?",
+        "autoClaim": "boolean?",
+        "allowedDomains": "string[]?"
+      },
+      "result": "PageInfo"
+    },
+    "page.release": {
+      "description": "Release an exclusive AI lease on a page (by the owning AI or the host); persistent pages stay open in the AI pool for reuse.",
+      "params": { "pageId": "string", "keepPersistent": "boolean?" },
+      "result": "PageInfo"
+    },
+    "page.setPersistent": {
+      "description": "Host-side persistent grant: mark a page or native tab as always-available for AI across tasks and sessions without closing on release.",
+      "params": {
+        "pageId": "string?",
+        "tabIndex": "number?",
+        "persistent": "boolean",
+        "autoClaim": "boolean?",
+        "allowedDomains": "string[]?"
+      },
+      "result": "PageInfo"
+    },
+    "page.claim": {
+      "description": "AI interface to retrieve its host-assigned page or exclusively claim an unassigned persistent always-open AI page; otherwise stays in the Waiting Room.",
+      "params": { "pageId": "string?", "agentId": "string?" },
+      "result": { "assigned": "boolean", "waiting": "boolean", "page": "PageInfo?" }
+    },
+    "page.listPendingNavigations": {
+      "description": "List cross-domain navigation requests initiated by AI agents awaiting host approval.",
+      "params": { "pageId": "string?" },
+      "result": { "requests": "PendingNavigationApproval[]" }
+    },
+    "page.approveNavigation": {
+      "description": "Host-side decision on a pending cross-domain AI navigation request (allow_once, allow_domain, or deny).",
+      "params": { "requestId": "string", "decision": "string", "executeNow": "boolean?" },
+      "result": { "resolved": "boolean", "decision": "string", "request": "PendingNavigationApproval" }
     },
     "space.create": {
       "description": "Create an isolated AgentSpace (shared persistent Profile* or private ephemeral OTRProfile).",
@@ -199,6 +283,10 @@
     "dialog.closed",
     "takeover.changed",
     "network.tunnelStateChanged",
+    "agent.updated",
+    "agent.leaseReleased",
+    "navigation.approvalRequired",
+    "navigation.approvalResolved",
     "cdp.event"
   ]
 }

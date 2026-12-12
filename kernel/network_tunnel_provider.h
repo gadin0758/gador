@@ -15,6 +15,8 @@ namespace content {
 class BrowserContext;
 }  // namespace content
 
+class Profile;
+
 namespace agent_kernel {
 
 enum class RouteMode {
@@ -67,6 +69,9 @@ class NetworkTunnelProvider {
 
   // Runtime hot-switch without restarting Chromium.
   bool SetTunnel(const TunnelConfig& config);
+  static bool IsValidWebRtcPolicy(const std::string& policy);
+  static void ApplyWebRtcPolicyToProfile(Profile* profile,
+                                         const std::string& webrtc_policy);
   void OnTunnelHealthChanged(const std::string& scope, bool healthy);
   void RegisterSpaceContextAlias(const std::string& space_id,
                                  const std::string& browser_context_unique_id);

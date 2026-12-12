@@ -1,5 +1,6 @@
 #include "chrome/browser/agent_kernel/ui/gador_toolbar_controls.h"
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <unordered_map>
@@ -17,13 +18,17 @@
 #include "third_party/skia/include/core/SkColor.h"
 #include "third_party/skia/include/core/SkPoint.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
+#include "ui/color/color_id.h"
+#include "ui/color/color_provider.h"
 #include "ui/gfx/canvas.h"
+#include "ui/gfx/color_utils.h"
 #include "ui/gfx/font_list.h"
 #include "ui/gfx/geometry/insets.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/views/controls/button/button.h"
 #include "ui/views/layout/box_layout.h"
+#include "ui/views/widget/widget.h"
 
 namespace agent_kernel::views_ui {
 
@@ -147,13 +152,21 @@ class GadorAiBeaconPill : public views::Button {
 
   ~GadorAiBeaconPill() override { anim_timer_.Stop(); }
 
-  void Update(bool active, bool paused, size_t count) {
-    active_ = active;
+  void Update(bool active,
+              bool paused,
+              size_t count,
+              size_t waiting_count,
+              const std::string& active_agent_name,
+              bool pending_nav) {
+    active_ = active || waiting_count > 0 || pending_nav;
     paused_ = paused;
     count_ = count;
+    waiting_count_ = waiting_count;
+    active_agent_name_ = active_agent_name;
+    pending_nav_ = pending_nav;
     SetVisible(active_);
 
-    if (!active_ || paused_) {
+    if (!active_ || (paused_ && !pending_nav_)) {
       anim_timer_.Stop();
     } else if (!anim_timer_.IsRunning()) {
       anim_timer_.Start(FROM_HERE, base::Milliseconds(33),
@@ -166,7 +179,15 @@ class GadorAiBeaconPill : public views::Button {
 
   gfx::Size CalculatePreferredSize(
       const views::SizeBounds& available_size) const override {
-    return active_ ? gfx::Size(116, 28) : gfx::Size(0, 0);
+    if (!active_) {
+      return gfx::Size(0, 0);
+    }
+    if (!active_agent_name_.empty()) {
+      const int extra = static_cast<int>(
+          std::min<size_t>(active_agent_name_.size(), 14)) * 7;
+      return gfx::Size(std::clamp(88 + extra, 118, 176), 28);
+    }
+    return gfx::Size(124, 28);
   }
 
   void PaintButtonContents(gfx::Canvas* canvas) override {
@@ -175,12 +196,17 @@ class GadorAiBeaconPill : public views::Button {
     }
     const gfx::RectF bounds(GetLocalBounds());
     const bool hovered = GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
+    const bool dark_theme =
+        GetColorProvider() &&
+        color_utils::IsDark(GetColorProvider()->GetColor(ui::kColorFrameActive));
+    const bool warn_mode = paused_ || pending_nav_;
 
     // Pill surface
     cc::PaintFlags pill;
     pill.setAntiAlias(true);
-    pill.setColor(paused_ ? SkColorSetARGB(hovered ? 78 : 54, 255, 181, 71)
-                          : SkColorSetARGB(hovered ? 82 : 56, 125, 152, 255));
+    pill.setColor(warn_mode
+                      ? SkColorSetARGB(hovered ? 92 : 62, 245, 158, 11)
+                      : SkColorSetARGB(hovered ? 88 : 54, 79, 114, 255));
     canvas->DrawRoundRect(gfx::RectF(1, 2, bounds.width() - 2, 24), 12.0f,
                           pill);
 
@@ -188,8 +214,8 @@ class GadorAiBeaconPill : public views::Button {
     border.setAntiAlias(true);
     border.setStyle(cc::PaintFlags::kStroke_Style);
     border.setStrokeWidth(1.0f);
-    border.setColor(paused_ ? SkColorSetARGB(150, 255, 181, 71)
-                            : SkColorSetARGB(160, 138, 162, 255));
+    border.setColor(warn_mode ? SkColorSetARGB(185, 245, 158, 11)
+                              : SkColorSetARGB(180, 99, 130, 255));
     canvas->DrawRoundRect(gfx::RectF(1, 2, bounds.width() - 2, 24), 12.0f,
                           border);
 
@@ -202,8 +228,8 @@ class GadorAiBeaconPill : public views::Button {
     // Diffuse outer aura
     {
       const SkColor4f c_in =
-          paused_ ? SkColor4f{1.0f, 0.71f, 0.28f, 0.42f}
-                  : SkColor4f{0.49f, 0.60f, 1.0f, 0.44f + 0.16f * wave};
+          warn_mode ? SkColor4f{1.0f, 0.71f, 0.28f, 0.48f}
+                    : SkColor4f{0.39f, 0.52f, 1.0f, 0.44f + 0.16f * wave};
       const SkColor4f c_out = SkColor4f{c_in.fR, c_in.fG, c_in.fB, 0.0f};
       const SkColor4f colors[2] = {c_in, c_out};
       const SkScalar pos[2] = {0.0f, 1.0f};
@@ -220,8 +246,9 @@ class GadorAiBeaconPill : public views::Button {
       ring.setAntiAlias(true);
       ring.setStyle(cc::PaintFlags::kStroke_Style);
       ring.setStrokeWidth(1.0f);
-      ring.setColor(
-          SkColorSetARGB(static_cast<U8CPU>(155 * (1.0f - wave)), 162, 182, 255));
+      ring.setColor(SkColorSetARGB(
+          static_cast<U8CPU>(165 * (1.0f - wave)), warn_mode ? 245 : 110,
+          warn_mode ? 158 : 140, warn_mode ? 11 : 255));
       canvas->DrawCircle(gfx::PointF(center.fX, center.fY), 5.5f + 5.0f * wave,
                          ring);
     }
@@ -230,10 +257,10 @@ class GadorAiBeaconPill : public views::Button {
     {
       const SkColor4f colors[3] = {
           SkColor4f{1.0f, 1.0f, 1.0f, 1.0f},
-          paused_ ? SkColor4f{1.0f, 0.90f, 0.68f, 1.0f}
-                  : SkColor4f{0.86f, 0.90f, 1.0f, 1.0f},
-          paused_ ? SkColor4f{1.0f, 0.71f, 0.28f, 1.0f}
-                  : SkColor4f{0.44f, 0.56f, 1.0f, 1.0f}};
+          warn_mode ? SkColor4f{1.0f, 0.90f, 0.68f, 1.0f}
+                    : SkColor4f{0.86f, 0.90f, 1.0f, 1.0f},
+          warn_mode ? SkColor4f{0.96f, 0.62f, 0.04f, 1.0f}
+                    : SkColor4f{0.31f, 0.46f, 0.98f, 1.0f}};
       const SkScalar pos[3] = {0.0f, 0.42f, 1.0f};
       cc::PaintFlags core;
       core.setAntiAlias(true);
@@ -242,14 +269,29 @@ class GadorAiBeaconPill : public views::Button {
       canvas->DrawCircle(gfx::PointF(center.fX, center.fY), 4.4f, core);
     }
 
-    const std::u16string text =
-        paused_
-            ? base::UTF8ToUTF16("已停止 (" + std::to_string(count_) + ")")
-            : base::UTF8ToUTF16("AI 运行 (" + std::to_string(count_) + ")");
+    std::string label_utf8;
+    if (pending_nav_) {
+      label_utf8 = "⚠ 跨站待批";
+    } else if (!active_agent_name_.empty()) {
+      std::string short_name = active_agent_name_.substr(0, 12);
+      label_utf8 = (paused_ ? "暂停:" : "AI:") + short_name;
+    } else if (count_ > 0) {
+      label_utf8 = paused_ ? ("已停止 (" + std::to_string(count_) + ")")
+                           : ("AI 运行 (" + std::to_string(count_) + ")");
+    } else {
+      label_utf8 = "等待区 (" + std::to_string(waiting_count_) + ")";
+    }
+
+    const SkColor text_color =
+        warn_mode
+            ? (dark_theme ? SkColorSetRGB(255, 224, 150)
+                          : SkColorSetRGB(146, 64, 14))
+            : (dark_theme ? SkColorSetRGB(224, 232, 255)
+                          : SkColorSetRGB(30, 58, 138));
     gfx::FontList font("Inter, Noto Sans CJK SC, Sans, 12px");
     canvas->DrawStringRectWithFlags(
-        text, font.DeriveWithWeight(gfx::Font::Weight::MEDIUM),
-        paused_ ? SkColorSetRGB(255, 212, 138) : SkColorSetRGB(224, 232, 255),
+        base::UTF8ToUTF16(label_utf8),
+        font.DeriveWithWeight(gfx::Font::Weight::SEMIBOLD), text_color,
         gfx::Rect(27, 2, bounds.width() - 32, 24),
         gfx::Canvas::TEXT_ALIGN_LEFT | gfx::Canvas::NO_SUBPIXEL_RENDERING);
   }
@@ -266,6 +308,9 @@ class GadorAiBeaconPill : public views::Button {
   bool active_ = false;
   bool paused_ = false;
   size_t count_ = 0;
+  size_t waiting_count_ = 0;
+  bool pending_nav_ = false;
+  std::string active_agent_name_;
   double phase_ = 0.0;
   base::RepeatingTimer anim_timer_;
 };
@@ -363,19 +408,43 @@ class GadorHandoverButton : public views::Button {
     SetVisible(false);
   }
 
-  void Update(bool eligible, bool is_ai_tab) {
+  void Update(bool eligible,
+              bool is_ai_tab,
+              bool persistent,
+              const std::string& agent_name,
+              bool pending_nav) {
     eligible_ = eligible;
     is_ai_tab_ = is_ai_tab;
+    persistent_ = persistent;
+    agent_name_ = agent_name;
+    pending_nav_ = pending_nav;
     SetVisible(eligible_);
-    SetTooltipText(is_ai_tab_ ? u"从 AI 收回当前网页（保留页面不关闭）"
-                              : u"将当前已有网页直接交给 AI 操作");
+    if (pending_nav_) {
+      SetTooltipText(u"当前网页有 AI 跨站跳转请求待宿主审批");
+    } else if (!agent_name_.empty()) {
+      SetTooltipText(base::UTF8ToUTF16("已分配给 " + agent_name_ +
+                                       "（点击切换分配、设持续开放或收回）"));
+    } else if (is_ai_tab_) {
+      SetTooltipText(u"管理当前 AI 网页分配、持续开放或收回");
+    } else {
+      SetTooltipText(u"手动将当前网页分配给等待区 AI 或设为持续开放");
+    }
     PreferredSizeChanged();
     SchedulePaint();
   }
 
   gfx::Size CalculatePreferredSize(
       const views::SizeBounds& available_size) const override {
-    return eligible_ ? gfx::Size(64, 28) : gfx::Size(0, 0);
+    if (!eligible_) {
+      return gfx::Size(0, 0);
+    }
+    if (pending_nav_) {
+      return gfx::Size(86, 28);
+    }
+    if (!agent_name_.empty()) {
+      return gfx::Size(74, 28);
+    }
+    return gfx::Size(72, 28);
   }
 
   void PaintButtonContents(gfx::Canvas* canvas) override {
@@ -385,29 +454,47 @@ class GadorHandoverButton : public views::Button {
     const gfx::RectF bounds(GetLocalBounds());
     const bool hovered =
         GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
+    const bool dark_theme =
+        GetColorProvider() &&
+        color_utils::IsDark(GetColorProvider()->GetColor(ui::kColorFrameActive));
 
     cc::PaintFlags bg;
     bg.setAntiAlias(true);
-    bg.setColor(is_ai_tab_
-                    ? SkColorSetARGB(hovered ? 96 : 64, 125, 152, 255)
-                    : SkColorSetARGB(hovered ? 56 : 26, 125, 152, 255));
+    if (pending_nav_) {
+      bg.setColor(SkColorSetARGB(hovered ? 120 : 84, 245, 158, 11));
+    } else {
+      bg.setColor(is_ai_tab_
+                      ? SkColorSetARGB(hovered ? 96 : 64, 99, 130, 255)
+                      : SkColorSetARGB(hovered ? 62 : 30, 99, 130, 255));
+    }
     canvas->DrawRoundRect(gfx::RectF(1, 2, bounds.width() - 2, 24), 12.0f, bg);
 
     cc::PaintFlags border;
     border.setAntiAlias(true);
     border.setStyle(cc::PaintFlags::kStroke_Style);
     border.setStrokeWidth(1.0f);
-    border.setColor(is_ai_tab_ ? SkColorSetARGB(175, 125, 152, 255)
-                               : SkColorSetARGB(hovered ? 130 : 80, 125, 152, 255));
+    border.setColor(pending_nav_
+                        ? SkColorSetARGB(210, 245, 158, 11)
+                        : (is_ai_tab_
+                               ? SkColorSetARGB(185, 99, 130, 255)
+                               : SkColorSetARGB(hovered ? 140 : 90, 99, 130, 255)));
     canvas->DrawRoundRect(gfx::RectF(1, 2, bounds.width() - 2, 24), 12.0f,
                           border);
 
-    const std::u16string label = is_ai_tab_ ? u"收回 AI" : u"交给 AI";
+    const std::u16string label =
+        pending_nav_
+            ? u"审批跳转 ▾"
+            : (is_ai_tab_ ? (persistent_ ? u"常驻 AI ▾" : u"分配/收回 ▾")
+                          : u"分配 AI ▾");
+    const SkColor text_color =
+        pending_nav_
+            ? (dark_theme ? SkColorSetRGB(255, 224, 150)
+                          : SkColorSetRGB(146, 64, 14))
+            : (dark_theme ? SkColorSetRGB(196, 212, 255)
+                          : SkColorSetRGB(37, 70, 196));
     gfx::FontList font("Inter, Noto Sans CJK SC, Sans, 11px");
     canvas->DrawStringRectWithFlags(
-        label, font.DeriveWithWeight(gfx::Font::Weight::MEDIUM),
-        is_ai_tab_ ? SkColorSetRGB(125, 152, 255)
-                   : SkColorSetRGB(115, 134, 178),
+        label, font.DeriveWithWeight(gfx::Font::Weight::MEDIUM), text_color,
         gfx::Rect(2, 2, bounds.width() - 4, 24),
         gfx::Canvas::TEXT_ALIGN_CENTER | gfx::Canvas::NO_SUBPIXEL_RENDERING);
   }
@@ -415,6 +502,9 @@ class GadorHandoverButton : public views::Button {
  private:
   bool eligible_ = false;
   bool is_ai_tab_ = false;
+  bool persistent_ = false;
+  bool pending_nav_ = false;
+  std::string agent_name_;
 };
 
 BEGIN_METADATA(GadorHandoverButton)
@@ -441,7 +531,8 @@ GadorToolbarControls::GadorToolbarControls(Profile* profile,
       base::BindRepeating(&GadorToolbarControls::OnStopOrResumeAi,
                           base::Unretained(this))));
   handover_button_ = AddChildView(std::make_unique<GadorHandoverButton>(
-      callbacks_.on_toggle_handover_active_tab));
+      base::BindRepeating(&GadorToolbarControls::OnShowAllocationMenu,
+                          base::Unretained(this))));
 
   const auto& ui_cfg = GadorNativeUiConfig::GetInstance()->Get();
   // Native vertical sidebar <-> top tab bar layout switcher
@@ -493,6 +584,13 @@ void GadorToolbarControls::PollAgentState() {
   const size_t count = pages.size();
   const bool active = count > 0;
 
+  size_t waiting_count = 0;
+  for (const auto& ag : manager->ListAgents()) {
+    if (ag.state == "waiting") {
+      ++waiting_count;
+    }
+  }
+
   bool any_running = false;
   if (active) {
     std::unordered_map<std::string, ControlState> states;
@@ -511,10 +609,16 @@ void GadorToolbarControls::PollAgentState() {
 
   bool next_tab_is_ai = false;
   bool next_tab_eligible = false;
+  bool next_tab_persistent = false;
+  bool next_tab_pending_nav = false;
+  std::string next_tab_agent_name;
   if (callbacks_.get_active_web_contents) {
     if (content::WebContents* wc = callbacks_.get_active_web_contents.Run()) {
-      const auto st = AgentSpaceManager::GetWebContentsAiState(wc);
-      next_tab_is_ai = (st != TabAiState::kNone);
+      const auto badge = AgentSpaceManager::GetWebContentsAiBadge(wc);
+      next_tab_is_ai = (badge.state != TabAiState::kNone);
+      next_tab_persistent = badge.persistent_open;
+      next_tab_pending_nav = badge.has_pending_nav;
+      next_tab_agent_name = badge.agent_name;
       const GURL& url = wc->GetVisibleURL();
       const std::string spec = url.is_valid() ? url.spec() : "";
       next_tab_eligible =
@@ -525,20 +629,151 @@ void GadorToolbarControls::PollAgentState() {
   }
 
   if (active != ai_active_ || paused != ai_paused_ ||
-      count != active_page_count_ || next_tab_is_ai != active_tab_is_ai_ ||
-      next_tab_eligible != active_tab_eligible_) {
+      count != active_page_count_ || waiting_count != waiting_agent_count_ ||
+      next_tab_is_ai != active_tab_is_ai_ ||
+      next_tab_eligible != active_tab_eligible_ ||
+      next_tab_persistent != active_tab_persistent_ ||
+      next_tab_pending_nav != active_tab_pending_nav_ ||
+      next_tab_agent_name != active_tab_agent_name_) {
     ai_active_ = active;
     ai_paused_ = paused;
     active_page_count_ = count;
+    waiting_agent_count_ = waiting_count;
     active_tab_is_ai_ = next_tab_is_ai;
     active_tab_eligible_ = next_tab_eligible;
-    ai_beacon_pill_->Update(ai_active_, ai_paused_, active_page_count_);
+    active_tab_persistent_ = next_tab_persistent;
+    active_tab_pending_nav_ = next_tab_pending_nav;
+    active_tab_agent_name_ = next_tab_agent_name;
+    ai_beacon_pill_->Update(ai_active_, ai_paused_, active_page_count_,
+                            waiting_agent_count_, active_tab_agent_name_,
+                            active_tab_pending_nav_);
     stop_ai_button_->Update(ai_active_, ai_paused_);
     if (handover_button_) {
-      handover_button_->Update(active_tab_eligible_, active_tab_is_ai_);
+      handover_button_->Update(active_tab_eligible_, active_tab_is_ai_,
+                               active_tab_persistent_, active_tab_agent_name_,
+                               active_tab_pending_nav_);
     }
     PreferredSizeChanged();
   }
+}
+
+namespace {
+constexpr int kCmdApproveNavOnce = 1001;
+constexpr int kCmdApproveNavDomain = 1002;
+constexpr int kCmdDenyNav = 1003;
+constexpr int kCmdTogglePersistent = 1010;
+constexpr int kCmdReclaimAi = 1011;
+constexpr int kCmdOpenOverview = 1012;
+constexpr int kCmdAssignAgentBase = 2000;
+}  // namespace
+
+void GadorToolbarControls::OnShowAllocationMenu() {
+  if (!profile_ || !handover_button_ || !callbacks_.get_active_web_contents) {
+    return;
+  }
+  auto* manager = AgentSpaceManagerFactory::GetForProfile(profile_);
+  content::WebContents* wc = callbacks_.get_active_web_contents.Run();
+  if (!manager || !wc) {
+    return;
+  }
+
+  alloc_menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
+  menu_agent_ids_.clear();
+  menu_pending_nav_req_id_.clear();
+
+  const auto page_id = manager->FindPageIdByWebContents(wc);
+  if (page_id.has_value()) {
+    const auto pending = manager->ListPendingNavigations(*page_id);
+    if (!pending.empty()) {
+      menu_pending_nav_req_id_ = pending[0].request_id;
+      alloc_menu_model_->AddItem(
+          kCmdApproveNavOnce,
+          base::UTF8ToUTF16("✓ 允许本次跳转到 " + pending[0].target_domain));
+      alloc_menu_model_->AddItem(
+          kCmdApproveNavDomain,
+          base::UTF8ToUTF16("✓ 始终允许该域名 (" + pending[0].target_domain + ")"));
+      alloc_menu_model_->AddItem(kCmdDenyNav, u"✕ 拒绝本次跨站跳转");
+      alloc_menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+    }
+  }
+
+  const auto agents = manager->ListAgents();
+  if (agents.empty()) {
+    alloc_menu_model_->AddItem(kCmdOpenOverview,
+                               u"等待区暂无在线 AI（点击打开 AI 总览）");
+  } else {
+    for (size_t i = 0; i < agents.size(); ++i) {
+      menu_agent_ids_.push_back(agents[i].agent_id);
+      std::string suffix =
+          agents[i].state == "waiting"
+              ? " [等待区]"
+              : (" [已持 " + std::to_string(agents[i].assigned_page_count) + " 页]");
+      alloc_menu_model_->AddItem(
+          kCmdAssignAgentBase + static_cast<int>(i),
+          base::UTF8ToUTF16("分配给 " + agents[i].agent_name + suffix));
+    }
+  }
+
+  alloc_menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+  alloc_menu_model_->AddCheckItem(kCmdTogglePersistent,
+                                  u"设为持续开放（允许 AI 一直使用）");
+  if (active_tab_is_ai_) {
+    alloc_menu_model_->AddItem(kCmdReclaimAi, u"收回 AI（释放控制权）");
+  }
+  alloc_menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+  alloc_menu_model_->AddItem(kCmdOpenOverview, u"打开 AI 等待区与分配总览");
+
+  alloc_menu_runner_ = std::make_unique<views::MenuRunner>(
+      alloc_menu_model_.get(), views::MenuRunner::HAS_MNEMONICS);
+  alloc_menu_runner_->RunMenuAt(
+      GetWidget(), nullptr, handover_button_->GetBoundsInScreen(),
+      views::MenuAnchorPosition::kTopRight,
+      ui::mojom::MenuSourceType::kMouse);
+}
+
+bool GadorToolbarControls::IsCommandIdChecked(int command_id) const {
+  if (command_id == kCmdTogglePersistent) {
+    return active_tab_persistent_;
+  }
+  return false;
+}
+
+void GadorToolbarControls::ExecuteCommand(int command_id, int /*event_flags*/) {
+  if (!profile_ || !callbacks_.get_active_web_contents) {
+    return;
+  }
+  auto* manager = AgentSpaceManagerFactory::GetForProfile(profile_);
+  content::WebContents* wc = callbacks_.get_active_web_contents.Run();
+  if (!manager || !wc) {
+    return;
+  }
+
+  if (command_id == kCmdApproveNavOnce && !menu_pending_nav_req_id_.empty()) {
+    manager->ResolveNavigationApproval(menu_pending_nav_req_id_, "allow_once",
+                                       /*execute_now=*/true);
+  } else if (command_id == kCmdApproveNavDomain &&
+             !menu_pending_nav_req_id_.empty()) {
+    manager->ResolveNavigationApproval(menu_pending_nav_req_id_, "allow_domain",
+                                       /*execute_now=*/true);
+  } else if (command_id == kCmdDenyNav && !menu_pending_nav_req_id_.empty()) {
+    manager->ResolveNavigationApproval(menu_pending_nav_req_id_, "deny",
+                                       /*execute_now=*/false);
+  } else if (command_id == kCmdTogglePersistent) {
+    manager->SetNativeTabPersistent(wc, !active_tab_persistent_, true, {});
+  } else if (command_id == kCmdReclaimAi) {
+    manager->DetachNativeTab(wc);
+  } else if (command_id == kCmdOpenOverview) {
+    if (callbacks_.on_open_ai_space) {
+      callbacks_.on_open_ai_space.Run();
+    }
+  } else if (command_id >= kCmdAssignAgentBase) {
+    size_t idx = static_cast<size_t>(command_id - kCmdAssignAgentBase);
+    if (idx < menu_agent_ids_.size()) {
+      manager->AssignNativeTab(wc, menu_agent_ids_[idx], std::nullopt,
+                               std::nullopt, {});
+    }
+  }
+  PollAgentState();
 }
 
 void GadorToolbarControls::OnStopOrResumeAi() {

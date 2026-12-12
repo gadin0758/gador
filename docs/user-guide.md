@@ -87,6 +87,28 @@ gador --desktop --disable-wayland-ime     # 保持 Wayland 但禁用 text-input-
 - **账户与同步**：工具栏头像弹窗与 `Gador 设置 → 账户与同步` 实时识别当前已登录的 Google 账号列表，支持直接跳转管理或添加账号。
 - **四引擎默认搜索**：支持在 `Gador 设置 → 搜索引擎` 或新标签页一键切换 **Google / Bing / 百度 / DuckDuckGo**，地址栏 Omnibox 与新标签页同步生效。
 
+### 3.3 无窗口守护模式的扩展策略
+
+无窗口守护模式（`gador` 无参数、`--agent-daemon` 或 `--ozone-platform=headless`）只加载对 AI 有用的扩展：
+
+- **保留**：已安装并启用的模块扩展（如 privacy-shield），以及 PDF 查看器等不带后台页的 Chromium 组件扩展。
+- **不加载**：profile 里安装的第三方扩展（翻译、用户脚本等），以及带后台页的 Chromium 组件扩展（Glic、Contextual Tasks、NTP 组件等）。
+- 登录态、Cookie、书签等 profile 数据不受影响；桌面模式（`gador --desktop`）行为不变。
+- 需要完整扩展环境时，用 `GADOR_DAEMON_FULL_EXTENSIONS=1 gador` 启动守护模式。
+- VPN 行为不变：只有 `~/.config/gador/vpn/profiles.json` 里带 `autoApply` 的档案才会自动应用。
+
+### 3.4 无窗口守护模式的内存档位
+
+无窗口守护模式默认带一组内存瘦身开关（关闭后台网络、组件更新、同步、崩溃上报、默认应用，静音），用环境变量 `GADOR_DAEMON_MEMORY` 调整：
+
+| 取值 | 效果 |
+|---|---|
+| `trim`（默认） | 瘦身开关组；其中 `--disable-breakpad` 会关闭崩溃转储 |
+| `aggressive` | 另加 `--enable-low-end-device-mode` 与 `--in-process-gpu`：更省内存，但重页面可能因 V8 堆上限 256 MB 加载失败，GPU 不再独立沙箱 |
+| `off` | 不加任何内存开关（保留崩溃转储等） |
+
+桌面模式不受影响。
+
 ---
 
 ## 4. 模块驱动的自定义设置权限

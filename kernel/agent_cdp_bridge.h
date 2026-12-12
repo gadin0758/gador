@@ -23,8 +23,11 @@ class AgentCdpBridge : public content::DevToolsAgentHostClient {
   using MessageCallback =
       base::RepeatingCallback<void(const std::string& page_id,
                                    base::span<const uint8_t> payload)>;
+  using CloseCallback = base::RepeatingCallback<void(const std::string& page_id)>;
 
-  AgentCdpBridge(AgentSpaceManager* manager, MessageCallback on_message);
+  AgentCdpBridge(AgentSpaceManager* manager,
+                 MessageCallback on_message,
+                 CloseCallback on_closed = {});
   AgentCdpBridge(const AgentCdpBridge&) = delete;
   AgentCdpBridge& operator=(const AgentCdpBridge&) = delete;
   ~AgentCdpBridge() override;
@@ -47,6 +50,7 @@ class AgentCdpBridge : public content::DevToolsAgentHostClient {
  private:
   raw_ptr<AgentSpaceManager> manager_;
   MessageCallback on_message_;
+  CloseCallback on_closed_;
   std::map<std::string, scoped_refptr<content::DevToolsAgentHost>> attached_;
 };
 

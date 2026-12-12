@@ -63,6 +63,29 @@ bool NetworkTunnelProvider::IsValidIPv6Policy(const std::string& policy) {
   return policy == "disable" || policy == "prefer_ipv4" || policy == "auto";
 }
 
+// static
+bool NetworkTunnelProvider::IsValidWebRtcPolicy(const std::string& policy) {
+  return policy == "disable_non_proxied_udp" ||
+         policy == "default_public_interface_only" ||
+         policy == "default_public_and_private_interfaces" ||
+         policy == "default";
+}
+
+// static
+void NetworkTunnelProvider::ApplyWebRtcPolicyToProfile(
+    Profile* profile,
+    const std::string& webrtc_policy) {
+  if (!profile) {
+    return;
+  }
+  const std::string effective =
+      IsValidWebRtcPolicy(webrtc_policy) ? webrtc_policy
+                                         : "disable_non_proxied_udp";
+  if (PrefService* prefs = profile->GetPrefs()) {
+    prefs->SetString(prefs::kWebRTCIPHandlingPolicy, effective);
+  }
+}
+
 void NetworkTunnelProvider::ApplyIPv6PolicyToNetworkService(
     const std::string& ipv6_policy) const {
   if (auto* network_service = content::GetNetworkService()) {
@@ -86,14 +109,6 @@ void NetworkTunnelProvider::ApplyToNetworkContextParams(
     return;
   }
 
-  // Enforce WebRTC IPv4/IPv6 leak prevention on the profile prefs.
-  if (Profile* profile = Profile::FromBrowserContext(browser_context)) {
-    if (PrefService* prefs = profile->GetPrefs()) {
-      prefs->SetString(prefs::kWebRTCIPHandlingPolicy,
-                       "disable_non_proxied_udp");
-    }
-  }
-
   std::string scope_key = "browser";
   if (browser_context->IsOffTheRecord()) {
     const std::string ctx_id = browser_context->UniqueId();
@@ -109,6 +124,12 @@ void NetworkTunnelProvider::ApplyToNetworkContextParams(
   }
   if (it == routes_.end()) {
     return;
+  }
+
+  // Apply the route's WebRTC IP handling policy (defaults to
+  // disable_non_proxied_udp to prevent IPv4/IPv6 UDP leaks).
+  if (Profile* profile = Profile::FromBrowserContext(browser_context)) {
+    ApplyWebRtcPolicyToProfile(profile, it->second.config.webrtc_policy);
   }
 
   ApplyIPv6PolicyToNetworkService(it->second.config.ipv6_policy);
@@ -136,6 +157,13 @@ bool NetworkTunnelProvider::SetTunnel(const TunnelConfig& config) {
   status.config = config;
   if (status.config.webrtc_policy.empty()) {
     status.config.webrtc_policy = "disable_non_proxied_udp";
+  }
+  if (!IsValidWebRtcPolicy(status.config.webrtc_policy)) {
+    return false;
+  }
+  if (status.config.mode == RouteMode::kStrictTunnel &&
+      status.config.webrtc_policy != "disable_non_proxied_udp") {
+    return false;
   }
   if (status.config.ipv6_policy.empty()) {
     status.config.ipv6_policy = "disable";

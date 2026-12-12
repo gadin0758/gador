@@ -47,19 +47,27 @@ FrameDecoder::PushResult FrameDecoder::Push(const uint8_t* data, size_t size) {
       break;
     }
 
-    res.frames.emplace_back(
-        reinterpret_cast<const char*>(buffer_.data() + offset + 4), len);
+    if (len > 0) {
+      res.frames.emplace_back(
+          reinterpret_cast<const char*>(buffer_.data() + offset + 4), len);
+    }
     offset += 4 + len;
   }
 
   if (offset > 0) {
     buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(offset));
+    if (buffer_.empty() && buffer_.capacity() > (1024u * 1024u)) {
+      buffer_.shrink_to_fit();
+    }
   }
   return res;
 }
 
 void FrameDecoder::Reset() {
   buffer_.clear();
+  if (buffer_.capacity() > (1024u * 1024u)) {
+    buffer_.shrink_to_fit();
+  }
 }
 
 }  // namespace agent_kernel::core

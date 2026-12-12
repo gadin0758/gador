@@ -71,13 +71,28 @@ export class GadorMcpServer {
   #client;
   #sitePlugins;
   #toolMap = new Map();
+  #agentName;
+  #agentId = null;
+  #leaseTtlMs;
+  #autoRegister;
+  #heartbeatTimer = null;
 
   constructor({
     socketPath,
     pluginsDir = SITE_PLUGINS_DIR,
     autoReconnect = true,
     beforeReconnect = null,
+    agentName = null,
+    leaseTtlMs = 30000,
+    autoRegister = true,
   } = {}) {
+    this.#agentName =
+      agentName ||
+      process.env.GADOR_AGENT_NAME ||
+      process.env.MCP_CLIENT_NAME ||
+      `mcp-${process.pid}`;
+    this.#leaseTtlMs = leaseTtlMs;
+    this.#autoRegister = autoRegister;
     this.#client = new AgentKernelClient({
       socketPath,
       autoReconnect,
@@ -100,11 +115,47 @@ export class GadorMcpServer {
     }
   }
 
+  async #ensureRegistered() {
+    if (!this.#autoRegister) return null;
+    try {
+      const reg = await this.#client.registerAgent({
+        agentName: this.#agentName,
+        clientType: "mcp",
+        leaseTtlMs: this.#leaseTtlMs,
+      });
+      if (reg && reg.agentId) {
+        this.#agentId = reg.agentId;
+      }
+      if (!this.#heartbeatTimer) {
+        const intervalMs = Math.max(3000, Math.floor(this.#leaseTtlMs / 3));
+        this.#heartbeatTimer = setInterval(() => {
+          if (!this.#client.connected) return;
+          this.#client.heartbeatAgent(this.#agentId || undefined).catch(() => {
+            // Re-register on next call if kernel restarted
+            this.#ensureRegistered().catch(() => {});
+          });
+        }, intervalMs);
+        this.#heartbeatTimer.unref();
+      }
+      return reg;
+    } catch {
+      return null;
+    }
+  }
+
   async connectKernel() {
     await this.#client.connect();
+    await this.#ensureRegistered();
   }
 
   async close() {
+    if (this.#heartbeatTimer) {
+      clearInterval(this.#heartbeatTimer);
+      this.#heartbeatTimer = null;
+    }
+    if (this.#autoRegister && this.#client.connected && this.#agentId) {
+      await this.#client.unregisterAgent(this.#agentId).catch(() => {});
+    }
     await this.#client.close();
   }
 
@@ -157,7 +208,14 @@ export class GadorMcpServer {
 
   async #dispatch(method, params) {
     switch (method) {
-      case "initialize":
+      case "initialize": {
+        const clientName = params?.clientInfo?.name;
+        if (typeof clientName === "string" && clientName.trim()) {
+          this.#agentName = clientName.trim();
+          if (this.#client.connected) {
+            await this.#ensureRegistered();
+          }
+        }
         return {
           protocolVersion: MCP_PROTOCOL_VERSION,
           capabilities: {
@@ -167,6 +225,7 @@ export class GadorMcpServer {
           },
           serverInfo: SERVER_INFO,
         };
+      }
 
       case "ping":
         return {};
@@ -193,6 +252,9 @@ export class GadorMcpServer {
           throw e;
         }
         try {
+          if (this.#autoRegister && !this.#agentId) {
+            await this.#ensureRegistered();
+          }
           let payload;
           if (entry.kind === "core") {
             payload = await entry.def.invoke(this.#client, args);

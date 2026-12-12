@@ -48,10 +48,11 @@ int main(int argc, char** argv) {
 
   agent_kernel::core::UdsPosixServer server(
       socket_path,
-      [&router](const std::string& req) {
-        return router.HandleRequestJson(req);
+      [&router](uint64_t conn_id, int32_t peer_pid, const std::string& req) {
+        return router.HandleClientRequestJson(conn_id, peer_pid, req);
       },
-      [&router]() { return router.BuildReconnectReplayEvents(); });
+      [&router]() { return router.BuildReconnectReplayEvents(); },
+      [&router](uint64_t conn_id) { router.OnClientDisconnected(conn_id); });
   server_ptr = &server;
 
   std::string err;
@@ -61,8 +62,13 @@ int main(int argc, char** argv) {
   }
 
   std::cout << "READY " << socket_path << std::endl;
+  int sweep_ticks = 0;
   while (!g_stop.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (++sweep_ticks >= 40) {
+      sweep_ticks = 0;
+      router.SweepExpiredLeases();
+    }
   }
   server.Stop();
   return 0;

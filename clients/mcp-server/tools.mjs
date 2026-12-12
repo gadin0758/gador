@@ -712,16 +712,66 @@ export const CORE_MCP_TOOLS = [
     },
   },
   {
+    name: "agent_status",
+    description:
+      "Inspect this AI agent's Waiting Room registration status, assigned pages, and unassigned persistent always-open AI pages available to claim. Pages leased by other AI agents remain strictly invisible.",
+    inputSchema: { type: "object", properties: {} },
+    invoke: async (client) => {
+      const [agents, pages] = await Promise.all([
+        client.listAgents().catch(() => ({ agents: [], waitingCount: 0 })),
+        client.listPages().catch(() => ({ pages: [] })),
+      ]);
+      return {
+        agents: agents.agents || [],
+        waitingCount: agents.waitingCount || 0,
+        accessiblePages: pages.pages || [],
+      };
+    },
+  },
+  {
+    name: "page_claim",
+    description:
+      "Retrieve a page manually assigned to this AI agent by the host, or exclusively claim an unassigned persistent always-open AI page. If none is available yet, stays cleanly in the Waiting Room until the host assigns a tab.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageId: {
+          type: "string",
+          description: "Optional specific persistent or pre-assigned pageId to claim.",
+        },
+      },
+    },
+    invoke: (client, args) =>
+      client.claimPage(
+        typeof args?.pageId === "string" && args.pageId
+          ? { pageId: args.pageId }
+          : {}
+      ),
+  },
+  {
+    name: "page_release",
+    description:
+      "Explicitly release this AI agent's exclusive lease on a page so the host or another agent can take over. Persistent always-open pages remain open in the AI pool for reuse.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageId: { type: "string" },
+      },
+      required: ["pageId"],
+    },
+    invoke: (client, args) => client.releasePage(String(args.pageId || "")),
+  },
+  {
     name: "browser_list_native_tabs",
     description:
-      "List native browser tabs in Overview format, distinguishing AI-controlled glowing tabs from normal human tabs.",
+      "List native browser tabs accessible to this AI agent (only tabs assigned to this agent or persistently opened for AI; personal tabs and tabs leased by other AI agents are strictly hidden).",
     inputSchema: { type: "object", properties: {} },
     invoke: (client) => client.call("page.listNativeTabs", {}),
   },
   {
     name: "browser_attach_active_tab",
     description:
-      "Attach to an existing user-opened browser tab (active tab or given tabIndex) so AI can operate it directly in-place with tab-level optical glow.",
+      "Attach to a persistently opened AI tab (personal tabs require manual host assignment from the Gador toolbar or Settings -> AI and return ERR_HOST_ASSIGNMENT_REQUIRED).",
     inputSchema: {
       type: "object",
       properties: {
@@ -729,19 +779,28 @@ export const CORE_MCP_TOOLS = [
         tabIndex: { type: "integer" },
       },
     },
-    invoke: (client, args) => client.call("page.attachActiveTab", args || {}),
+    invoke: (client, args) => {
+      const safe = {};
+      if (typeof args?.spaceId === "string" && args.spaceId) safe.spaceId = args.spaceId;
+      if (Number.isInteger(args?.tabIndex)) safe.tabIndex = args.tabIndex;
+      return client.call("page.attachActiveTab", safe);
+    },
   },
   {
     name: "browser_detach_tab",
     description:
-      "Release an AI-controlled native tab back to normal human browsing without closing the webpage.",
+      "Release this AI agent's lease on an attached native tab without closing the webpage (persistent pages remain open in the AI pool).",
     inputSchema: {
       type: "object",
       properties: {
         pageId: { type: "string" },
       },
     },
-    invoke: (client, args) => client.call("page.detachTab", args || {}),
+    invoke: (client, args) =>
+      client.call(
+        "page.detachTab",
+        typeof args?.pageId === "string" && args.pageId ? { pageId: args.pageId } : {}
+      ),
   },
   // ---- Optional Pluggable Module Discovery & Privacy-Shield Audit Tools ----
   {

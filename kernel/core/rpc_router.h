@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,11 @@ class RpcRouter {
 
   // Thread-safe RPC entrypoint invoked by UdsPosixServer workers.
   std::string HandleRequestJson(const std::string& request_json);
+  std::string HandleClientRequestJson(uint64_t connection_id,
+                                      int32_t peer_pid,
+                                      const std::string& request_json);
+  void OnClientDisconnected(uint64_t connection_id);
+  void SweepExpiredLeases();
 
   // Returns serialized dialog.opened events to replay to newly connected clients.
   std::vector<std::string> BuildReconnectReplayEvents() const;
@@ -52,6 +58,7 @@ class RpcRouter {
   RuntimeMode runtime_mode_ = RuntimeMode::kDesktop;
   std::map<std::string, std::string> personal_cookies_;
   std::map<std::string, std::map<std::string, std::string>> private_cookies_;
+  std::set<uint64_t> latched_agent_conns_;
 };
 
 }  // namespace agent_kernel::core

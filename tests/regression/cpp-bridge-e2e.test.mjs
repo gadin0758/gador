@@ -115,12 +115,12 @@ test("Cross-Language E2E Gate: Real C++20 POSIX UDS daemon <-> Node protocol cli
   const active = await client.attachView(pShared.pageId, true);
   assert.equal(active.controlState, "USER_ACTIVE");
   await assert.rejects(
-    () => client.sendCdp(pShared.pageId, "Page.navigate", { url: "https://example.org" }),
+    () => client.sendCdp(pShared.pageId, "Page.navigate", { url: "https://sub.example.com" }),
     (err) => err.code === "ERR_HUMAN_IN_CONTROL"
   );
   const released = await client.releaseTakeover(shared.spaceId);
   assert.equal(released.controlState, "AGENT_RUNNING");
-  const nav = await client.sendCdp(pShared.pageId, "Page.navigate", { url: "https://example.org" });
+  const nav = await client.sendCdp(pShared.pageId, "Page.navigate", { url: "https://sub.example.com" });
   assert.ok(nav.frameId);
 
   // 6. Independent VPN interface rules (shared space override rejected, private allowed)

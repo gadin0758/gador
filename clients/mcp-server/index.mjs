@@ -104,6 +104,7 @@ async function ensureKernelSocketReady(socketPath) {
       bin,
       [
         "--agent-daemon",
+        "--ozone-platform=headless",
         `--user-data-dir=${gadorDataDir}`,
         `--agent-socket=${socketPath}`,
         "--class=gador",
@@ -149,11 +150,15 @@ rl.on("close", async () => {
   process.exit(0);
 });
 
-// Best-effort non-blocking eager connect so `initialize`/`tools/list` respond
-// immediately even while gador is restarting, and the first kernel RPC
-// transparently attaches or auto-reconnects.
-server.connectKernel().catch((err) => {
-  process.stderr.write(
-    `[gador-mcp] Initial kernel UDS connect deferred (${socketPath}): ${err.message}; will auto-reconnect on demand.\n`
-  );
+// Attach eagerly ONLY if a Gador kernel (desktop or daemon) is already listening.
+// Do NOT auto-spawn a headless daemon during bare MCP startup (`initialize`/`tools/list`)
+// so `~/.config/gador/SingletonLock` is never preempted before the user opens desktop Gador;
+// the first actual browser tool call will transparently connect or auto-boot on demand.
+probeUdsReachable(socketPath, 200).then((probe) => {
+  if (!probe.reachable) return;
+  server.connectKernel().catch((err) => {
+    process.stderr.write(
+      `[gador-mcp] Initial kernel UDS connect deferred (${socketPath}): ${err.message}; will auto-reconnect on demand.\n`
+    );
+  });
 });

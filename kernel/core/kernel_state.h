@@ -55,6 +55,39 @@ struct PageInfo {
   uint64_t mount_count = 0;
   bool in_personal_tab_strip = false;  // Invariant: always false
   std::optional<OpenDialog> open_dialog;
+
+  // Multi-agent allocation, persistent-open grant, and same-site domain lock.
+  std::string assigned_agent_id;
+  std::string assigned_agent_name;
+  bool persistent_open = false;
+  bool auto_claim = true;
+  std::string locked_domain;
+  std::vector<std::string> allowed_domains;
+};
+
+struct AgentSession {
+  std::string agent_id;
+  std::string agent_name;
+  std::string client_type = "mcp";
+  uint64_t connection_id = 0;
+  int32_t peer_pid = 0;
+  int64_t lease_ttl_ms = 30000;
+  int64_t connected_at_ms = 0;
+  int64_t last_heartbeat_ms = 0;
+  size_t assigned_page_count = 0;
+  std::string state = "waiting";  // "waiting" | "assigned"
+};
+
+struct PendingNavigationApproval {
+  std::string request_id;
+  std::string page_id;
+  std::string agent_id;
+  std::string agent_name;
+  std::string from_url;
+  std::string from_domain;
+  std::string target_url;
+  std::string target_domain;
+  int64_t created_at_ms = 0;
 };
 
 struct TunnelPolicy {
@@ -103,14 +136,21 @@ class KernelState {
   OpStatus OpenPage(const std::string& space_id,
                     const std::string& url,
                     std::optional<Viewport> viewport,
-                    PageInfo* out_page);
+                    PageInfo* out_page,
+                    const std::string& owner_agent_id = "");
   OpStatus CapturePopupPage(const std::string& source_page_id,
                             const std::string& target_url,
                             PageInfo* out_page);
-  OpStatus ClosePage(const std::string& page_id);
+  OpStatus ClosePage(const std::string& page_id,
+                     const std::string& caller_agent_id = "",
+                     bool is_host = true);
   std::optional<PageInfo> GetPage(const std::string& page_id) const;
   std::vector<PageInfo> ListPages(
       const std::optional<std::string>& space_id = std::nullopt) const;
+  std::vector<PageInfo> ListPagesForCaller(
+      const std::optional<std::string>& space_id,
+      const std::string& caller_agent_id,
+      bool is_host) const;
 
   // Hot-mount into AgentSpaceWindow WebView (zero-copy) or detach to dock.
   OpStatus AttachView(const std::string& page_id,
@@ -124,9 +164,74 @@ class KernelState {
   OpStatus RequestTakeover(const std::string& space_id);
   OpStatus ReleaseTakeover(const std::string& space_id);
 
-  // Validates scope (ERR_TARGET_OUT_OF_SCOPE), control state (ERR_HUMAN_IN_CONTROL),
-  // and network Kill-Switch (ERR_TUNNEL_DISCONNECTED_FAIL_CLOSED) before CDP/mutating ops.
+  // Multi-agent Waiting Room, exclusive page lease, persistent-open pool, and
+  // crash-safe disconnect/heartbeat/PID recovery.
+  AgentSession RegisterAgent(const std::string& agent_name,
+                             const std::string& client_type,
+                             uint64_t connection_id,
+                             int32_t peer_pid,
+                             int64_t now_ms,
+                             int64_t lease_ttl_ms = 30000,
+                             const std::string& preferred_agent_id = "");
+  OpStatus HeartbeatAgent(const std::string& agent_id,
+                          int64_t now_ms,
+                          AgentSession* out_session = nullptr);
+  OpStatus UnregisterAgent(const std::string& agent_id,
+                           std::vector<std::string>* released_pages = nullptr);
+  std::vector<std::string> OnConnectionDisconnected(
+      uint64_t connection_id,
+      std::string* out_agent_id = nullptr);
+  std::vector<std::pair<std::string, std::string>> SweepExpiredAgents(
+      int64_t now_ms,
+      bool check_pid_liveness = true);
+  std::optional<AgentSession> FindAgentByConnection(uint64_t connection_id) const;
+  std::optional<AgentSession> GetAgent(const std::string& agent_id) const;
+  std::vector<AgentSession> ListAgents() const;
+
+  OpStatus AssignPage(const std::string& page_id,
+                      const std::string& agent_id,
+                      std::optional<bool> persistent_open,
+                      std::optional<bool> auto_claim,
+                      const std::vector<std::string>& extra_allowed_domains,
+                      PageInfo* out_page = nullptr);
+  OpStatus ReleasePage(const std::string& page_id,
+                       const std::string& caller_agent_id,
+                       bool is_host,
+                       std::optional<bool> keep_persistent = std::nullopt,
+                       PageInfo* out_page = nullptr);
+  OpStatus SetPagePersistent(const std::string& page_id,
+                             bool persistent_open,
+                             bool auto_claim,
+                             const std::vector<std::string>& extra_allowed_domains,
+                             PageInfo* out_page = nullptr);
+  OpStatus ClaimPage(const std::string& agent_id,
+                     const std::optional<std::string>& preferred_page_id,
+                     PageInfo* out_page,
+                     bool* out_assigned);
+
+  // Validates scope (ERR_TARGET_OUT_OF_SCOPE), multi-agent exclusive lease
+  // (ERR_PAGE_LOCKED_BY_OTHER_AGENT), control state (ERR_HUMAN_IN_CONTROL),
+  // and network Kill-Switch (ERR_TUNNEL_DISCONNECTED_FAIL_CLOSED).
   OpStatus AuthorizeAgentMutation(const std::string& page_id) const;
+  OpStatus AuthorizeAgentPageAccess(const std::string& page_id,
+                                    const std::string& caller_agent_id,
+                                    bool is_host) const;
+
+  // Enforces same-domain/subdomain navigation lock; cross-domain navigation
+  // creates a pending host approval request instead of navigating directly.
+  OpStatus CheckCrossDomainNavigation(const std::string& page_id,
+                                      const std::string& caller_agent_id,
+                                      bool is_host,
+                                      const std::string& target_url,
+                                      int64_t now_ms,
+                                      PendingNavigationApproval* out_pending = nullptr);
+  OpStatus UpdatePageUrl(const std::string& page_id,
+                         const std::string& new_url,
+                         bool update_locked_domain = false);
+  std::vector<PendingNavigationApproval> ListPendingNavigations() const;
+  OpStatus ResolveNavigationApproval(const std::string& request_id,
+                                     const std::string& decision,
+                                     PendingNavigationApproval* out_resolved = nullptr);
 
   // Non-blocking JS dialog lifecycle (survives client disconnects/reconnects).
   OpStatus RecordDialogOpened(const std::string& page_id, OpenDialog dialog);
@@ -149,11 +254,17 @@ class KernelState {
   static std::string ComputeEffectiveProxyRule(const TunnelPolicy& policy);
 
  private:
+  void RefreshAgentStates();
+
   uint64_t next_space_seq_ = 1;
   uint64_t next_page_seq_ = 1;
+  uint64_t next_agent_seq_ = 1;
+  uint64_t next_nav_req_seq_ = 1;
   std::map<std::string, SpaceInfo> spaces_;
   std::map<std::string, PageInfo> pages_;
   std::map<std::string, TunnelPolicy> routes_;
+  std::map<std::string, AgentSession> agents_;
+  std::map<std::string, PendingNavigationApproval> pending_navigations_;
 };
 
 const char* AuthModeToString(AuthMode mode);
