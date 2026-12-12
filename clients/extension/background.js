@@ -1,4 +1,24 @@
 const API_BASE = "http://127.0.0.1:43118";
+const FAST_POLL_MS = 1800;
+// 必须小于 FAST_POLL_MS：桥"挂起"（端口被占但不响应）时，本次请求在下一个 tick 前必然已结束。
+const FETCH_TIMEOUT_MS = 1500;
+
+// 快速轮询只在桥可达时存在：桌面模式（有 43118 桥）保持原来的 1.8 秒同步，
+// 桥不可达时不留常驻定时器，Service Worker 可以正常休眠。
+let fastPollTimer = null;
+// 上一次 fetch 尚未结束时为 true：此时直接跳过新的轮询，避免挂起请求堆积。
+let pollInFlight = false;
+
+function startFastPoll() {
+  if (fastPollTimer !== null) return;
+  fastPollTimer = setInterval(pollStatus, FAST_POLL_MS);
+}
+
+function stopFastPoll() {
+  if (fastPollTimer === null) return;
+  clearInterval(fastPollTimer);
+  fastPollTimer = null;
+}
 
 let lastStatus = {
   connected: false,
@@ -71,22 +91,21 @@ async function broadcastToTabs(st) {
 }
 
 async function pollStatus() {
+  // 重入保护：上一次请求未结束时直接跳过（桥挂起时不会堆积请求）。
+  if (pollInFlight) return lastStatus;
+  pollInFlight = true;
+
+  let data;
   try {
-    const res = await fetch(`${API_BASE}/api/state`, { cache: "no-store" });
+    const res = await fetch(`${API_BASE}/api/state`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    const next = computeStatus(data);
-    const changed =
-      next.state !== lastStatus.state ||
-      next.pageCount !== lastStatus.pageCount ||
-      next.runningCount !== lastStatus.runningCount ||
-      next.stoppedCount !== lastStatus.stoppedCount;
-    lastStatus = next;
-    updateBadge(next);
-    if (changed) {
-      await broadcastToTabs(next);
-    }
+    data = await res.json();
   } catch {
+    // 桥不可达 / 超时：立即停掉快速轮询，等 30 秒 alarm 再试。
+    stopFastPoll();
     const offline = {
       connected: false,
       pageCount: 0,
@@ -102,6 +121,22 @@ async function pollStatus() {
     if (changed) {
       await broadcastToTabs(offline);
     }
+    return lastStatus;
+  } finally {
+    pollInFlight = false;
+  }
+
+  startFastPoll();
+  const next = computeStatus(data);
+  const changed =
+    next.state !== lastStatus.state ||
+    next.pageCount !== lastStatus.pageCount ||
+    next.runningCount !== lastStatus.runningCount ||
+    next.stoppedCount !== lastStatus.stoppedCount;
+  lastStatus = next;
+  updateBadge(next);
+  if (changed) {
+    await broadcastToTabs(next);
   }
   return lastStatus;
 }
@@ -111,6 +146,7 @@ async function rpc(method, params) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ method, params }),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   return res.json();
 }
@@ -214,8 +250,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
-// Fast local loop while service worker is awake
-setInterval(pollStatus, 1800);
 pollStatus();
 upgradeStartupNewTabs();
 setTimeout(upgradeStartupNewTabs, 450);

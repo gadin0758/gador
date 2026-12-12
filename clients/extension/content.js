@@ -2,12 +2,7 @@
   if (window.top !== window) return;
   if (document.getElementById("gador-ai-light-host")) return;
 
-  const host = document.createElement("div");
-  host.id = "gador-ai-light-host";
-  host.style.cssText = "all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
-  const shadow = host.attachShadow({ mode: "open" });
-
-  shadow.innerHTML = `
+  const OVERLAY_HTML = `
     <style>
       :host { all: initial; }
       .root {
@@ -15,7 +10,7 @@
         position: fixed;
         inset: 0;
         pointer-events: none;
-        font-family: "Inter", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+        font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
       }
       .root.visible { display: block; }
 
@@ -48,9 +43,9 @@
         gap: 9px;
         padding: 7px 10px 7px 9px;
         border-radius: 999px;
-        background: rgba(13, 17, 29, 0.86);
-        color: #eef2ff;
-        border: 1px solid rgba(138, 162, 255, 0.34);
+        background: rgba(23, 26, 34, 0.92);
+        color: #e8eaf0;
+        border: 1px solid rgba(125, 152, 255, 0.34);
         box-shadow:
           0 12px 34px -10px rgba(7, 10, 22, 0.72),
           0 0 24px -6px rgba(125, 152, 255, 0.6);
@@ -188,23 +183,72 @@
     </div>
   `;
 
-  const root = shadow.getElementById("root");
-  const pill = shadow.getElementById("pill");
-  const beacon = shadow.getElementById("beacon");
-  const label = shadow.getElementById("label");
-  const btnStop = shadow.getElementById("btn-stop");
-  const btnView = shadow.getElementById("btn-view");
-  const btnMin = shadow.getElementById("btn-min");
-
+  let host = null;
+  let root = null;
+  let label = null;
+  let btnStop = null;
   let currentState = "IDLE";
 
+  function isActiveStatus(st) {
+    if (!st || st.pageCount === 0) return false;
+    return st.state === "AGENT_RUNNING" || st.state === "USER_ACTIVE";
+  }
+
+  // 懒挂载：只有 AI 活跃时才首次创建并插入带 CSS 动画的 Shadow DOM，
+  // 空闲 / 离线页面保持零 DOM、零动画开销。
+  // 所有节点先在局部变量里建好，全部成功后才赋值给 host；
+  // 中途抛错时 host 保持 null（不留半初始化状态），下一次状态消息会重试。
+  function ensureMounted() {
+    if (host) return true;
+    if (document.getElementById("gador-ai-light-host")) return false;
+
+    const nextHost = document.createElement("div");
+    nextHost.id = "gador-ai-light-host";
+    nextHost.style.cssText = "all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
+    const shadow = nextHost.attachShadow({ mode: "open" });
+    shadow.innerHTML = OVERLAY_HTML;
+
+    const nextRoot = shadow.getElementById("root");
+    const nextPill = shadow.getElementById("pill");
+    const beacon = shadow.getElementById("beacon");
+    const nextLabel = shadow.getElementById("label");
+    const nextBtnStop = shadow.getElementById("btn-stop");
+    const btnView = shadow.getElementById("btn-view");
+    const btnMin = shadow.getElementById("btn-min");
+    if (!nextRoot || !nextPill || !beacon || !nextLabel || !nextBtnStop || !btnView || !btnMin) {
+      return false;
+    }
+
+    nextBtnStop.onclick = () => {
+      const type = currentState === "USER_ACTIVE" ? "RESUME_AI" : "STOP_AI";
+      chrome.runtime.sendMessage({ type }, (resp) => {
+        if (resp?.status) applyStatus(resp.status);
+      });
+    };
+    btnView.onclick = () => {
+      chrome.runtime.sendMessage({ type: "OPEN_CONSOLE", hash: "ai" });
+    };
+    btnMin.onclick = () => nextPill.classList.add("minimized");
+    beacon.onclick = () => nextPill.classList.toggle("minimized");
+
+    document.documentElement.appendChild(nextHost);
+
+    host = nextHost;
+    root = nextRoot;
+    label = nextLabel;
+    btnStop = nextBtnStop;
+    return true;
+  }
+
   function applyStatus(st) {
-    if (!st || st.pageCount === 0 || st.state === "IDLE" || st.state === "OFFLINE") {
+    if (!isActiveStatus(st)) {
       currentState = "IDLE";
+      if (!root) return; // 尚未挂载：空闲状态不创建任何节点
       root.classList.remove("visible");
       root.dataset.state = "IDLE";
       return;
     }
+    if (!ensureMounted()) return;
     currentState = st.state;
     root.dataset.state = st.state;
     root.classList.add("visible");
@@ -220,25 +264,12 @@
     }
   }
 
-  btnStop.onclick = () => {
-    const type = currentState === "USER_ACTIVE" ? "RESUME_AI" : "STOP_AI";
-    chrome.runtime.sendMessage({ type }, (resp) => {
-      if (resp?.status) applyStatus(resp.status);
-    });
-  };
-  btnView.onclick = () => {
-    chrome.runtime.sendMessage({ type: "OPEN_CONSOLE", hash: "ai" });
-  };
-  btnMin.onclick = () => pill.classList.add("minimized");
-  beacon.onclick = () => pill.classList.toggle("minimized");
-
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg?.type === "GADOR_AI_STATUS") {
       applyStatus(msg.status);
     }
   });
 
-  document.documentElement.appendChild(host);
   chrome.runtime.sendMessage({ type: "GET_AI_STATUS" }, (resp) => {
     if (resp?.status) applyStatus(resp.status);
   });
