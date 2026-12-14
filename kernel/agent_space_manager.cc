@@ -26,11 +26,14 @@
 #include "base/task/thread_pool.h"
 #include "base/time/time.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "chrome/browser/agent_kernel/agent_offscreen_host.h"
+#include "chrome/browser/agent_kernel/core/kernel_state.h"
 #include "chrome/browser/agent_kernel/core/page_lifecycle_policy.h"
 #include "chrome/browser/agent_kernel/core/process_tree_memory.h"
 #include "chrome/browser/agent_kernel/core/security_guard.h"
 #include "chrome/browser/agent_kernel/network_tunnel_provider.h"
+#include "chrome/browser/agent_kernel/ui/agent_view_window.h"
 #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
 #include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
 #include "chrome/browser/profiles/profile.h"
@@ -58,6 +61,9 @@
 #include "ui/base/ime/mojom/text_input_state.mojom.h"
 #include "ui/base/ime/text_input_type.h"
 #include "ui/gfx/geometry/rect.h"
+#if BUILDFLAG(IS_OZONE)
+#include "ui/ozone/platform_selection.h"
+#endif
 #include "url/gurl.h"
 
 namespace agent_kernel {
@@ -71,6 +77,30 @@ constexpr base::TimeDelta kIdleDiscardSweepInterval = base::Seconds(30);
 constexpr base::TimeDelta kMemoryPressureSampleInterval = base::Seconds(60);
 // At most one pressure notification per minute.
 constexpr int64_t kMemoryPressureMinIntervalMs = 60 * 1000;
+
+core::ControlState ToCoreControlState(ControlState state) {
+  switch (state) {
+    case ControlState::kAgentRunning:
+      return core::ControlState::kAgentRunning;
+    case ControlState::kUserObserving:
+      return core::ControlState::kUserObserving;
+    case ControlState::kUserActive:
+      return core::ControlState::kUserActive;
+  }
+  return core::ControlState::kAgentRunning;
+}
+
+ControlState FromCoreControlState(core::ControlState state) {
+  switch (state) {
+    case core::ControlState::kAgentRunning:
+      return ControlState::kAgentRunning;
+    case core::ControlState::kUserObserving:
+      return ControlState::kUserObserving;
+    case core::ControlState::kUserActive:
+      return ControlState::kUserActive;
+  }
+  return ControlState::kAgentRunning;
+}
 
 // Ensures detached hidden Agent WebContents maintain foreground scheduling
 // priority (kUserBlocking) across main-frame process swaps without forcing
@@ -279,6 +309,8 @@ uint64_t AgentSpaceManager::GetAiTabStateGeneration() {
 AgentPageRecord::AgentPageRecord() = default;
 
 AgentPageRecord::~AgentPageRecord() {
+  // 必须最先释放顶层视图窗口，确保 WebContents 原生视图在自身析构前脱离 Widget。
+  view_window.reset();
   native_tab_observer.reset();
   native_tab_wc = nullptr;
   // Destroy WebContents before tearing down the offscreen WindowTreeHost so
@@ -418,6 +450,7 @@ void AgentSpaceManager::Shutdown() {
   agents_.clear();
   pending_navigations_.clear();
   for (auto& [page_id, page] : pages_) {
+    UnmountPageView(page.get(), /*readopt=*/false, /*defer_destroy=*/false);
     if (page_detach_hook_) {
       page_detach_hook_(page_id);
     }
@@ -507,6 +540,8 @@ KernelOpResult AgentSpaceManager::CloseSpace(const std::string& space_id) {
       }
       auto removed = std::move(pit->second);
       pit = pages_.erase(pit);
+      UnmountPageView(removed.get(), /*readopt=*/false,
+                      /*defer_destroy=*/false);
       if (removed->web_contents) {
         web_contents_delegate_->ClearDialogsForWebContents(
             removed->web_contents.get());
@@ -768,6 +803,29 @@ KernelOpResult AgentSpaceManager::ClosePage(
   }
   auto removed = std::move(it->second);
   pages_.erase(it);
+  UnmountPageView(removed.get(), /*readopt=*/false, /*defer_destroy=*/false);
+
+  // 关闭空间内最后一个挂载页时，通过统一状态机将 USER_OBSERVING 降回 AGENT_RUNNING。
+  bool control_state_changed = false;
+  ControlState next_control_state = ControlState::kAgentRunning;
+  if (auto sit = spaces_.find(space_id); sit != spaces_.end()) {
+    bool other_mounted = false;
+    for (const auto& [id, p] : pages_) {
+      if (p->space_id == space_id && p->view_window) {
+        other_mounted = true;
+        break;
+      }
+    }
+    const ControlState prev = sit->second->control_state;
+    next_control_state = FromCoreControlState(core::ResolveControlStateAfterUnmount(
+        ToCoreControlState(prev), other_mounted,
+        core::UnmountReason::kPageDestroyed));
+    if (next_control_state != prev) {
+      sit->second->control_state = next_control_state;
+      control_state_changed = true;
+    }
+  }
+
   content::WebContents* to_close = nullptr;
   if (removed->web_contents) {
     web_contents_delegate_->ClearDialogsForWebContents(
@@ -784,6 +842,15 @@ KernelOpResult AgentSpaceManager::ClosePage(
 
   if (to_close && GlobalNativeTabHostHooks().close_native_tab) {
     GlobalNativeTabHostHooks().close_native_tab.Run(to_close);
+  }
+
+  if (control_state_changed) {
+    base::DictValue tk_evt;
+    tk_evt.Set("spaceId", space_id);
+    tk_evt.Set("pageId", safe_page_id);
+    tk_evt.Set("reason", "page_closed");
+    tk_evt.Set("controlState", ControlStateToString(next_control_state));
+    EmitEvent("takeover.changed", DictToJson(tk_evt));
   }
 
   base::DictValue evt;
@@ -831,6 +898,66 @@ std::vector<PageSnapshot> AgentSpaceManager::ListPagesForCaller(
   return out;
 }
 
+// static
+bool AgentSpaceManager::PlatformSupportsViewMount() {
+#if BUILDFLAG(IS_OZONE)
+  static const bool kAvailable = [] {
+    const char* raw_name = ::ui::GetOzonePlatformName();
+    std::string_view name = raw_name ? raw_name : "";
+    return core::ResolveViewMountCapability(name).available;
+  }();
+  return kAvailable;
+#else
+  return true;
+#endif
+}
+
+bool AgentSpaceManager::IsViewMountAvailable() const {
+  return PlatformSupportsViewMount();
+}
+
+bool AgentSpaceManager::MountPageView(AgentPageRecord* page) {
+  if (!page || !page->web_contents) {
+    return false;
+  }
+  auto sit = spaces_.find(page->space_id);
+  if (sit == spaces_.end() || !sit->second->effective_profile) {
+    return false;
+  }
+  auto win = AgentViewWindow::Create(
+      sit->second->effective_profile, page->page_id, page->web_contents.get(),
+      page->viewport,
+      base::BindRepeating(&AgentSpaceManager::OnViewWindowClosed,
+                          weak_factory_.GetWeakPtr(), page->page_id));
+  if (!win) {
+    return false;
+  }
+  page->view_window = std::move(win);
+  return true;
+}
+
+void AgentSpaceManager::UnmountPageView(AgentPageRecord* page,
+                                        bool readopt,
+                                        bool defer_destroy) {
+  if (!page || !page->view_window) {
+    return;
+  }
+  std::unique_ptr<AgentViewWindow> win = std::move(page->view_window);
+  win->Detach();
+  if (readopt && page->offscreen_host && page->web_contents) {
+    page->offscreen_host->AdoptWebContents(page->web_contents.get(),
+                                           page->viewport);
+  }
+  page->view_interactive = false;
+  if (defer_destroy && base::SequencedTaskRunner::HasCurrentDefault()) {
+    // 禁止在 Widget 自身回调栈内同步析构 Widget，延后到下一次事件循环销毁。
+    base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
+        FROM_HERE, std::move(win));
+  } else {
+    win.reset();
+  }
+}
+
 KernelOpResult AgentSpaceManager::AttachView(const std::string& page_id,
                                              bool interactive,
                                              PageSnapshot* out_page,
@@ -839,17 +966,40 @@ KernelOpResult AgentSpaceManager::AttachView(const std::string& page_id,
   if (it == pages_.end()) {
     return KernelOpResult::Error("ERR_PAGE_NOT_FOUND", "Page not found");
   }
-  if (it->second->discarded && !EnsurePageAwake(page_id)) {
-    return KernelOpResult::Error(
-        "ERR_TARGET_OUT_OF_SCOPE",
-        "Failed to restore discarded Agent page for view attachment");
+  AgentPageRecord* page = it->second.get();
+
+  // 桌面原生标签页绝不额外创建顶层窗口，直接聚焦原标签页即可。
+  if (page->is_native_tab()) {
+    if (GlobalNativeTabHostHooks().focus_native_tab) {
+      GlobalNativeTabHostHooks().focus_native_tab.Run(
+          page->native_tab_wc.get());
+    }
+  } else {
+    // 必须先完成平台校验与真实窗口挂载，成功后再修改任何页面或空间状态。
+    if (!PlatformSupportsViewMount()) {
+      return KernelOpResult::Error(
+          "ERR_VIEW_MOUNT_UNAVAILABLE",
+          "View mounting is unavailable on this Ozone platform (headless)");
+    }
+    if (page->discarded && !EnsurePageAwake(page_id)) {
+      return KernelOpResult::Error(
+          "ERR_TARGET_OUT_OF_SCOPE",
+          "Failed to restore discarded Agent page for view attachment");
+    }
+    if (!page->view_window && !MountPageView(page)) {
+      return KernelOpResult::Error("ERR_VIEW_MOUNT_UNAVAILABLE",
+                                   "Failed to create the Agent view window");
+    }
+    page->view_window->ActivateAndFocus();
   }
+
   NotePageActivity(page_id);
-  it->second->view_attached = true;
-  it->second->mount_count += 1;
+  page->view_attached = true;
+  page->view_interactive = interactive && !page->is_native_tab();
+  page->mount_count += 1;
 
   ControlState state = ControlState::kAgentRunning;
-  if (auto sit = spaces_.find(it->second->space_id); sit != spaces_.end()) {
+  if (auto sit = spaces_.find(page->space_id); sit != spaces_.end()) {
     if (interactive) {
       sit->second->control_state = ControlState::kUserActive;
     } else if (sit->second->control_state != ControlState::kUserActive) {
@@ -857,16 +1007,17 @@ KernelOpResult AgentSpaceManager::AttachView(const std::string& page_id,
     }
     state = sit->second->control_state;
   }
+  SyncGlobalAiTabStates();
 
   if (out_page) {
-    *out_page = BuildPageSnapshot(*it->second);
+    *out_page = BuildPageSnapshot(*page);
   }
   if (out_state) {
     *out_state = state;
   }
 
   base::DictValue evt;
-  evt.Set("spaceId", it->second->space_id);
+  evt.Set("spaceId", page->space_id);
   evt.Set("pageId", page_id);
   evt.Set("controlState", ControlStateToString(state));
   EmitEvent("takeover.changed", DictToJson(evt));
@@ -880,22 +1031,33 @@ KernelOpResult AgentSpaceManager::DetachView(const std::string& page_id,
   if (it == pages_.end()) {
     return KernelOpResult::Error("ERR_PAGE_NOT_FOUND", "Page not found");
   }
-  it->second->view_attached = false;
-  if (it->second->offscreen_host && it->second->web_contents) {
-    it->second->offscreen_host->AdoptWebContents(it->second->web_contents.get(),
-                                                 it->second->viewport);
+  AgentPageRecord* page = it->second.get();
+  page->view_attached = false;
+  if (page->view_window) {
+    UnmountPageView(page, /*readopt=*/true, /*defer_destroy=*/false);
+  } else if (page->offscreen_host && page->web_contents) {
+    page->offscreen_host->AdoptWebContents(page->web_contents.get(),
+                                           page->viewport);
   }
 
-  ControlState state = ControlState::kAgentRunning;
-  if (auto sit = spaces_.find(it->second->space_id); sit != spaces_.end()) {
-    if (sit->second->control_state == ControlState::kUserObserving) {
-      sit->second->control_state = ControlState::kAgentRunning;
+  bool other_mounted = false;
+  for (const auto& [id, p] : pages_) {
+    if (p->space_id == page->space_id && p->view_window) {
+      other_mounted = true;
+      break;
     }
-    state = sit->second->control_state;
   }
+  ControlState state = ControlState::kAgentRunning;
+  if (auto sit = spaces_.find(page->space_id); sit != spaces_.end()) {
+    state = FromCoreControlState(core::ResolveControlStateAfterUnmount(
+        ToCoreControlState(sit->second->control_state), other_mounted,
+        core::UnmountReason::kAgentDetach));
+    sit->second->control_state = state;
+  }
+  SyncGlobalAiTabStates();
 
   if (out_page) {
-    *out_page = BuildPageSnapshot(*it->second);
+    *out_page = BuildPageSnapshot(*page);
   }
   if (out_state) {
     *out_state = state;
@@ -911,6 +1073,43 @@ KernelOpResult AgentSpaceManager::RequestTakeover(
   if (sit == spaces_.end()) {
     return KernelOpResult::Error("ERR_SPACE_NOT_FOUND", "Space not found");
   }
+  if (page_id.has_value() && !page_id->empty()) {
+    auto pit = pages_.find(*page_id);
+    if (pit == pages_.end()) {
+      return KernelOpResult::Error("ERR_PAGE_NOT_FOUND", "Page not found");
+    }
+    AgentPageRecord* page = pit->second.get();
+    if (page->space_id != space_id) {
+      return KernelOpResult::Error(
+          "ERR_TARGET_OUT_OF_SCOPE",
+          "Target page does not belong to the requested space");
+    }
+    if (page->is_native_tab()) {
+      if (GlobalNativeTabHostHooks().focus_native_tab) {
+        GlobalNativeTabHostHooks().focus_native_tab.Run(
+            page->native_tab_wc.get());
+      }
+    } else {
+      if (!PlatformSupportsViewMount()) {
+        return KernelOpResult::Error(
+            "ERR_VIEW_MOUNT_UNAVAILABLE",
+            "View mounting is unavailable on this Ozone platform (headless)");
+      }
+      if (page->discarded && !EnsurePageAwake(*page_id)) {
+        return KernelOpResult::Error(
+            "ERR_TARGET_OUT_OF_SCOPE",
+            "Failed to restore discarded Agent page for human takeover");
+      }
+      if (!page->view_window && !MountPageView(page)) {
+        return KernelOpResult::Error("ERR_VIEW_MOUNT_UNAVAILABLE",
+                                     "Failed to create the Agent view window");
+      }
+      page->view_window->ActivateAndFocus();
+      page->view_attached = true;
+      page->view_interactive = true;
+      NotePageActivity(*page_id);
+    }
+  }
   sit->second->control_state = ControlState::kUserActive;
   SyncGlobalAiTabStates();
 
@@ -923,6 +1122,44 @@ KernelOpResult AgentSpaceManager::RequestTakeover(
   evt.Set("controlState", ControlStateToString(ControlState::kUserActive));
   EmitEvent("takeover.changed", DictToJson(evt));
   return KernelOpResult::Ok();
+}
+
+void AgentSpaceManager::OnViewWindowClosed(const std::string& page_id) {
+  auto it = pages_.find(page_id);
+  if (it == pages_.end()) {
+    return;
+  }
+  AgentPageRecord* page = it->second.get();
+  if (!page->view_window) {
+    return;
+  }
+  const std::string space_id = page->space_id;
+  UnmountPageView(page, /*readopt=*/true, /*defer_destroy=*/true);
+  page->view_attached = false;
+
+  bool other_mounted = false;
+  for (const auto& [id, p] : pages_) {
+    if (p->space_id == space_id && p->view_window) {
+      other_mounted = true;
+      break;
+    }
+  }
+  ControlState next = ControlState::kAgentRunning;
+  if (auto sit = spaces_.find(space_id); sit != spaces_.end()) {
+    next = FromCoreControlState(core::ResolveControlStateAfterUnmount(
+        ToCoreControlState(sit->second->control_state), other_mounted,
+        core::UnmountReason::kUserClosedWindow));
+    sit->second->control_state = next;
+  }
+  NotePageActivity(page_id);
+  SyncGlobalAiTabStates();
+
+  base::DictValue evt;
+  evt.Set("spaceId", space_id);
+  evt.Set("pageId", page_id);
+  evt.Set("controlState", ControlStateToString(next));
+  evt.Set("reason", "view_closed_by_user");
+  EmitEvent("takeover.changed", DictToJson(evt));
 }
 
 KernelOpResult AgentSpaceManager::ReleaseTakeover(const std::string& space_id) {
@@ -1174,6 +1411,7 @@ KernelOpResult AgentSpaceManager::DetachNativeTabByPageId(
   }
   auto removed = std::move(it->second);
   pages_.erase(it);
+  UnmountPageView(removed.get(), /*readopt=*/false, /*defer_destroy=*/false);
   removed->native_tab_observer.reset();
   removed->native_tab_wc = nullptr;
   removed.reset();
@@ -1200,6 +1438,7 @@ void AgentSpaceManager::OnNativeTabDestroyed(const std::string& page_id) {
   }
   auto removed = std::move(it->second);
   pages_.erase(it);
+  UnmountPageView(removed.get(), /*readopt=*/false, /*defer_destroy=*/false);
   removed->native_tab_wc = nullptr;
   removed->native_tab_observer.reset();
   removed.reset();
@@ -2095,8 +2334,8 @@ bool AgentSpaceManager::IsPasswordInputFocused(
   if (!tim) {
     return false;
   }
-  const ui::mojom::TextInputState* state = tim->GetTextInputState();
-  return state && state->type == ui::TEXT_INPUT_TYPE_PASSWORD;
+  const ::ui::mojom::TextInputState* state = tim->GetTextInputState();
+  return state && state->type == ::ui::TEXT_INPUT_TYPE_PASSWORD;
 }
 
 PageSnapshot AgentSpaceManager::BuildPageSnapshot(
@@ -2106,6 +2345,7 @@ PageSnapshot AgentSpaceManager::BuildPageSnapshot(
   snap.space_id = page.space_id;
   snap.viewport = page.viewport;
   snap.view_attached = page.view_attached;
+  snap.view_mounted = page.view_window != nullptr;
   snap.mount_count = page.mount_count;
   snap.assigned_agent_id = page.assigned_agent_id;
   snap.assigned_agent_name = page.assigned_agent_name;
@@ -2171,6 +2411,8 @@ bool AgentSpaceManager::EnsurePageAwake(const std::string& page_id) {
       tunnel && !tunnel->CheckNetworkAllowedForSpace(page->space_id)) {
     return false;
   }
+  // 防御性卸载：已丢弃页面不应存在挂载窗口。
+  UnmountPageView(page, /*readopt=*/false, /*defer_destroy=*/false);
   // Native tabs are never discarded, so only owned offscreen pages get here.
   const std::string url_str =
       page->saved_url.empty() ? std::string("about:blank") : page->saved_url;
@@ -2268,6 +2510,7 @@ void AgentSpaceManager::DiscardPage(AgentPageRecord* page) {
   if (page_detach_hook_) {
     page_detach_hook_(page->page_id);
   }
+  UnmountPageView(page, /*readopt=*/false, /*defer_destroy=*/false);
   web_contents_delegate_->ClearDialogsForWebContents(wc);
   wc->SetDelegate(nullptr);
   page->web_contents.reset();

@@ -43,6 +43,30 @@ const char* RouteModeToString(RouteMode mode) {
   return "direct_only";
 }
 
+ViewMountCapability ResolveViewMountCapability(std::string_view ozone_platform) {
+  if (ozone_platform.empty() || ozone_platform == "headless") {
+    return {false,
+            "View mounting is unavailable on this Ozone platform (headless)"};
+  }
+  return {true, ""};
+}
+
+ControlState ResolveControlStateAfterUnmount(ControlState current,
+                                             bool other_page_still_mounted,
+                                             UnmountReason reason) {
+  // 同空间仍有其他页面处于已挂载状态时，保持当前控制态不变。
+  if (other_page_still_mounted) {
+    return current;
+  }
+  if (reason == UnmountReason::kUserClosedWindow) {
+    return ControlState::kAgentRunning;
+  }
+  if (current == ControlState::kUserObserving) {
+    return ControlState::kAgentRunning;
+  }
+  return current;
+}
+
 KernelState::KernelState() {
   TunnelPolicy default_route;
   default_route.scope = "browser";
@@ -53,6 +77,8 @@ KernelState::KernelState() {
   default_route.tunnel_healthy = true;
   routes_.emplace("browser", std::move(default_route));
 }
+
+KernelState::~KernelState() = default;
 
 std::string KernelState::CreateSpace(const std::string& name,
                                      AuthMode auth_mode,
@@ -215,7 +241,19 @@ OpStatus KernelState::ClosePage(const std::string& page_id,
       ++nit;
     }
   }
+  const std::string space_id = pit->second.space_id;
   pages_.erase(pit);
+  if (sit != spaces_.end()) {
+    bool other_mounted = false;
+    for (const auto& [id, p] : pages_) {
+      if (p.space_id == space_id && p.view_mounted) {
+        other_mounted = true;
+        break;
+      }
+    }
+    sit->second.control_state = ResolveControlStateAfterUnmount(
+        sit->second.control_state, other_mounted, UnmountReason::kPageDestroyed);
+  }
   RefreshAgentStates();
   return OpStatus::Ok();
 }
@@ -270,8 +308,16 @@ OpStatus KernelState::AttachView(const std::string& page_id,
   if (sit == spaces_.end()) {
     return OpStatus::Error("ERR_SPACE_NOT_FOUND", "Owning space missing");
   }
+  // 不可挂载时必须在修改任何页面/空间状态前直接报错。
+  if (!view_mount_available_) {
+    return OpStatus::Error(
+        "ERR_VIEW_MOUNT_UNAVAILABLE",
+        "View mounting is unavailable in this runtime (headless)");
+  }
 
   pit->second.view_attached = true;
+  pit->second.view_mounted = true;
+  pit->second.view_interactive = interactive;
   pit->second.mount_count += 1;
   if (interactive) {
     sit->second.control_state = ControlState::kUserActive;
@@ -301,9 +347,17 @@ OpStatus KernelState::DetachView(const std::string& page_id,
   }
 
   pit->second.view_attached = false;
-  if (sit->second.control_state == ControlState::kUserObserving) {
-    sit->second.control_state = ControlState::kAgentRunning;
+  pit->second.view_mounted = false;
+  pit->second.view_interactive = false;
+  bool other_mounted = false;
+  for (const auto& [id, p] : pages_) {
+    if (p.space_id == pit->second.space_id && p.view_mounted) {
+      other_mounted = true;
+      break;
+    }
   }
+  sit->second.control_state = ResolveControlStateAfterUnmount(
+      sit->second.control_state, other_mounted, UnmountReason::kAgentDetach);
   if (out_page) {
     *out_page = pit->second;
   }
@@ -313,10 +367,31 @@ OpStatus KernelState::DetachView(const std::string& page_id,
   return OpStatus::Ok();
 }
 
-OpStatus KernelState::RequestTakeover(const std::string& space_id) {
+OpStatus KernelState::RequestTakeover(
+    const std::string& space_id,
+    const std::optional<std::string>& page_id) {
   auto sit = spaces_.find(space_id);
   if (sit == spaces_.end()) {
     return OpStatus::Error("ERR_SPACE_NOT_FOUND", "Space not found");
+  }
+  if (page_id.has_value() && !page_id->empty()) {
+    auto pit = pages_.find(*page_id);
+    if (pit == pages_.end()) {
+      return OpStatus::Error("ERR_PAGE_NOT_FOUND", "Page not found");
+    }
+    if (pit->second.space_id != space_id) {
+      return OpStatus::Error(
+          "ERR_TARGET_OUT_OF_SCOPE",
+          "Target page does not belong to the requested space");
+    }
+    if (!view_mount_available_) {
+      return OpStatus::Error(
+          "ERR_VIEW_MOUNT_UNAVAILABLE",
+          "View mounting is unavailable in this runtime (headless)");
+    }
+    pit->second.view_attached = true;
+    pit->second.view_mounted = true;
+    pit->second.view_interactive = true;
   }
   sit->second.control_state = ControlState::kUserActive;
   return OpStatus::Ok();
@@ -328,6 +403,41 @@ OpStatus KernelState::ReleaseTakeover(const std::string& space_id) {
     return OpStatus::Error("ERR_SPACE_NOT_FOUND", "Space not found");
   }
   sit->second.control_state = ControlState::kAgentRunning;
+  return OpStatus::Ok();
+}
+
+OpStatus KernelState::NotifyViewWindowClosed(const std::string& page_id,
+                                             ControlState* out_state,
+                                             std::string* out_space_id) {
+  auto pit = pages_.find(page_id);
+  if (pit == pages_.end()) {
+    return OpStatus::Error("ERR_PAGE_NOT_FOUND", "Page not found");
+  }
+  const std::string space_id = pit->second.space_id;
+  pit->second.view_attached = false;
+  pit->second.view_mounted = false;
+  pit->second.view_interactive = false;
+
+  bool other_mounted = false;
+  for (const auto& [id, p] : pages_) {
+    if (p.space_id == space_id && p.view_mounted) {
+      other_mounted = true;
+      break;
+    }
+  }
+  ControlState next = ControlState::kAgentRunning;
+  if (auto sit = spaces_.find(space_id); sit != spaces_.end()) {
+    next = ResolveControlStateAfterUnmount(sit->second.control_state,
+                                           other_mounted,
+                                           UnmountReason::kUserClosedWindow);
+    sit->second.control_state = next;
+  }
+  if (out_state) {
+    *out_state = next;
+  }
+  if (out_space_id) {
+    *out_space_id = space_id;
+  }
   return OpStatus::Ok();
 }
 

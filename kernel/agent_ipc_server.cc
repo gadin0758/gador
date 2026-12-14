@@ -213,6 +213,7 @@ base::DictValue PageToDict(const PageSnapshot& p) {
   d.Set("url", p.url);
   d.Set("viewport", std::move(vp));
   d.Set("viewAttached", p.view_attached);
+  d.Set("viewMounted", p.view_mounted);
   d.Set("mountCount", static_cast<int>(p.mount_count));
   d.Set("hasOpenDialog", p.has_open_dialog);
   d.Set("assignedAgentId", p.assigned_agent_id);
@@ -564,10 +565,14 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
                   caller_agent_id.empty());
 
   if (method == "agent.capabilities") {
+    const bool view_mount_available =
+        space_manager_ && space_manager_->IsViewMountAvailable();
     base::ListValue features;
     features.Append("dual-mode-auth");
     features.Append("detached-agent-space");
-    features.Append("hot-view-mount");
+    if (view_mount_available) {
+      features.Append("hot-view-mount");
+    }
     features.Append("non-blocking-dialogs");
     features.Append("independent-vpn-tunnel");
     features.Append("ipv6-optimization");
@@ -594,6 +599,7 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
     res.Set("chromiumVersion", "158.0.8127.36");
     res.Set("runtimeMode", daemon_mode_ ? "daemon" : "desktop");
     res.Set("windowShownByDefault", !daemon_mode_);
+    res.Set("viewMountAvailable", view_mount_available);
     res.Set("features", std::move(features));
     res.Set("authModes", std::move(auth_modes));
     res.Set("networkPolicies", std::move(net_policies));
@@ -970,6 +976,7 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
     base::DictValue res;
     res.Set("pageId", page.page_id);
     res.Set("viewAttached", true);
+    res.Set("viewMounted", page.view_mounted);
     res.Set("controlState", ControlStateToString(cstate));
     res.Set("mountCount", static_cast<int>(page.mount_count));
     reply_promise->set_value(MakeOkReply(id, std::move(res)));
@@ -989,6 +996,7 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
     base::DictValue res;
     res.Set("pageId", page.page_id);
     res.Set("viewAttached", false);
+    res.Set("viewMounted", false);
     res.Set("controlState", ControlStateToString(cstate));
     reply_promise->set_value(MakeOkReply(id, std::move(res)));
     return;
@@ -1117,9 +1125,16 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
       reply_promise->set_value(MakeErrorReply(id, st.error_code, st.message));
       return;
     }
+    bool mounted = false;
+    if (pid.has_value() && !pid->empty()) {
+      if (auto pinfo = space_manager_->GetPage(*pid); pinfo.has_value()) {
+        mounted = pinfo->view_mounted;
+      }
+    }
     base::DictValue res;
     res.Set("spaceId", sid);
     res.Set("controlState", "USER_ACTIVE");
+    res.Set("viewMounted", mounted);
     reply_promise->set_value(MakeOkReply(id, std::move(res)));
     return;
   }
@@ -1198,7 +1213,13 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
     }
     if (sec.verdict == core::SecurityVerdict::kRequireHumanTakeover) {
       if (auto sid = space_manager_->GetSpaceIdForPage(pid); sid.has_value()) {
-        space_manager_->RequestTakeover(*sid, pid, sec.reason);
+        auto tk_st = space_manager_->RequestTakeover(*sid, pid, sec.reason);
+        if (!tk_st.ok) {
+          LOG(WARNING) << "[gador] sensitive-action auto-takeover unavailable "
+                          "for "
+                       << pid << ": " << tk_st.error_code << " ("
+                       << tk_st.message << ")";
+        }
       }
       reply_promise->set_value(MakeErrorReply(
           id, "ERR_SENSITIVE_ACTION_REQUIRES_HUMAN", sec.message));

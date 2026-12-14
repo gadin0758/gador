@@ -11,8 +11,8 @@ description: Control the gador Chromium kernel over its 0600 Unix Domain Socket 
 
 在执行任何浏览器任务前，先查询 `agent.capabilities`（或 MCP 等价工具）确认当前内核版本、运行形态、支持的认证模式、网络策略及已加载的站点插件：
 
-- `agent.capabilities` → 获取 `protocolVersion`、`runtimeMode`（`desktop` 或 `daemon`）、`windowShownByDefault`、`authModes`、`networkPolicies`、`features`。
-- **桌面无窗口守护模式（`runtimeMode: "daemon"`）**：通过 `--agent-daemon`（或 `AGENT_KERNEL_DAEMON=1`）启动时，浏览器静默常驻后台且**不向用户显示任何窗口**（`windowShownByDefault: false`），所有页面在后台隐藏态以非零视口与前台调度优先级执行；仅当用户主动展开或遇到 2FA/验证码需要人工接管时才可按需热挂载。常规桌面带窗启动为 `runtimeMode: "desktop"`。
+- `agent.capabilities` → 获取 `protocolVersion`、`runtimeMode`（`desktop` 或 `daemon`）、`windowShownByDefault`、`viewMountAvailable`、`authModes`、`networkPolicies`、`features`（仅当 `viewMountAvailable: true` 时包含 `hot-view-mount`）。
+- **桌面无窗口守护模式（`runtimeMode: "daemon"`）**：通过 `--agent-daemon`（或 `AGENT_KERNEL_DAEMON=1`）启动时，浏览器静默常驻后台且**不向用户显示任何窗口**（`windowShownByDefault: false`），所有页面在后台隐藏态以非零视口与前台调度优先级执行；仅当用户主动展开或遇到 2FA/验证码需要人工接管时才可按需热挂载真实顶层窗口（headless Ozone 下 `viewMountAvailable: false`，调用热挂载会诚实返回 `ERR_VIEW_MOUNT_UNAVAILABLE`）。常规桌面带窗启动为 `runtimeMode: "desktop"`。
 
 ## 2. 选择正确的空间认证模式（`space.create`）
 
@@ -28,7 +28,7 @@ description: Control the gador Chromium kernel over its 0600 Unix Domain Socket 
 创建与管理页面（桌面带窗模式下直接以原生标签页运行并以标签光效标识，守护模式下在后台运行）：
 - `page.open`（桌面模式直接打开原生标签页并点亮标签光效；无窗守护模式确保非零视口，默认 `1280x800`）
 - `page.list`、`page.close`
-- `page.attachView` / `page.detachView`（配合视图热挂载/卸载）
+- `page.attachView` / `page.detachView`（配合视图热挂载/卸载；返回 `viewMounted` 指示当前是否有真实顶层窗口承载该页面）
 - 原生标签双向移交与总览接口：`page.listNativeTabs`（总览区分 AI 标签与普通标签）、`page.attachActiveTab`（将用户已有网页直接交给 AI 接管并点亮标签光效）、`page.detachTab`（从 AI 收回标签且保持网页打开）、`page.focusTab`（聚焦指定或下一个 AI 原生标签）
 
 **感知与操控推荐顺序（省 Token、高稳定）：**
@@ -148,6 +148,7 @@ Gador 将 **隐私与指纹防护** 设计为独立可插拔模块 `privacy-shie
 - `ERR_HOST_ASSIGNMENT_REQUIRED`：普通个人标签页默认禁止 AI 直接附着，需宿主在工具栏或设置页手动分配或设为持续开放
 - `ERR_HOST_ONLY_METHOD`：仅宿主可调用的管理接口（如 `page.assign`、`page.setPersistent`、`page.approveNavigation`、踢出其他 Agent），已注册 AI 连接不可越权调用或伪造 `fromHost`
 - `ERR_CROSS_DOMAIN_REQUIRES_HOST_APPROVAL`：AI 试图跨主域名跳转，已挂起等待宿主审批
+- `ERR_VIEW_MOUNT_UNAVAILABLE`：当前运行环境（如 headless Ozone）不支持真实顶层视图挂载，`page.attachView` 或带 `pageId` 的 `takeover.request` 会直接失败且不修改任何控制状态
 - `ERR_INTERNAL`：内核内部异常
 
 > 扩展参考文档：

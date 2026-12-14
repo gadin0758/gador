@@ -35,6 +35,7 @@ class WebContents;
 namespace agent_kernel {
 
 class AgentOffscreenHost;
+class AgentViewWindow;
 class NativeTabLifecycleObserver;
 
 enum class TabAiState {
@@ -134,12 +135,15 @@ struct AgentPageRecord {
   // Owned offscreen WebContents (used in headless/daemon mode).
   std::unique_ptr<content::WebContents> web_contents;
   std::unique_ptr<AgentOffscreenHost> offscreen_host;
+  // 声明在 web_contents/offscreen_host 之后，析构时优先释放真实顶层窗口。
+  std::unique_ptr<AgentViewWindow> view_window;
   // Non-owning pointer when hosted directly as a native Browser tab.
   raw_ptr<content::WebContents> native_tab_wc = nullptr;
   std::unique_ptr<NativeTabLifecycleObserver> native_tab_observer;
   bool owned_native_tab = false;
   gfx::Size viewport{1280, 800};
   bool view_attached = false;
+  bool view_interactive = false;
   uint64_t mount_count = 0;
 
   // Idle lifecycle (see core::DecidePageLifecycle). last_activity_ms is the
@@ -188,6 +192,7 @@ struct PageSnapshot {
   std::string url;
   gfx::Size viewport{1280, 800};
   bool view_attached = false;
+  bool view_mounted = false;
   uint64_t mount_count = 0;
   bool has_open_dialog = false;
   std::string assigned_agent_id;
@@ -293,6 +298,11 @@ class AgentSpaceManager : public KeyedService {
                                  const std::optional<std::string>& page_id,
                                  const std::string& reason);
   KernelOpResult ReleaseTakeover(const std::string& space_id);
+
+  // 人类主动关闭 AgentViewWindow 顶层窗口时的 UI 线程回调。
+  void OnViewWindowClosed(const std::string& page_id);
+  // 当前 Ozone 平台是否支持真实顶层视图挂载（headless 下返回 false）。
+  bool IsViewMountAvailable() const;
 
   // Non-blocking JS dialog governance (survives client disconnects/reconnects).
   void NotifyDialogOpened(content::WebContents* web_contents,
@@ -427,6 +437,13 @@ class AgentSpaceManager : public KeyedService {
   PageSnapshot BuildPageSnapshot(const AgentPageRecord& page) const;
   void EmitEvent(const std::string& event_name,
                  const std::string& params_json) const;
+
+  // 统一视图挂载/卸载收口：所有卸载路径均经由 UnmountPageView。
+  bool MountPageView(AgentPageRecord* page);
+  void UnmountPageView(AgentPageRecord* page,
+                       bool readopt,
+                       bool defer_destroy);
+  static bool PlatformSupportsViewMount();
 
   // Creates (or recreates after a discard) the owned detached WebContents and
   // its offscreen host for |page|, loads |url| and restores the delegate and

@@ -24,11 +24,22 @@ void HandleSignal(int) {
 // Used for cross-language C++ <-> Node P0/P1 regression gate verification.
 int main(int argc, char** argv) {
   std::string socket_path = "/tmp/gador-daemon.sock";
-  if (argc >= 2) {
-    socket_path = argv[1];
-  } else if (const char* env_sock = std::getenv("AGENT_KERNEL_SOCKET");
-             env_sock && env_sock[0] != '\0') {
-    socket_path = env_sock;
+  bool view_mount_available = false;
+  bool socket_arg_set = false;
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+    if (arg == "--view-mount-available") {
+      view_mount_available = true;
+    } else if (!socket_arg_set) {
+      socket_path = std::move(arg);
+      socket_arg_set = true;
+    }
+  }
+  if (!socket_arg_set) {
+    if (const char* env_sock = std::getenv("AGENT_KERNEL_SOCKET");
+        env_sock && env_sock[0] != '\0') {
+      socket_path = env_sock;
+    }
   }
 
   std::signal(SIGINT, HandleSignal);
@@ -42,6 +53,9 @@ int main(int argc, char** argv) {
         }
       },
       agent_kernel::core::RuntimeMode::kDaemon);
+  // 独立无界面核心守护进程默认无显示环境，诚实声明不可挂载视图；
+  // 仅当显式传入 --view-mount-available（回归测试）时启用模拟挂载。
+  router.SetViewMountAvailable(view_mount_available);
 
   // Seed one simulated personal session cookie for dual-auth E2E verification.
   router.SeedPersonalCookie("ba_session", "personal_logged_in_token");

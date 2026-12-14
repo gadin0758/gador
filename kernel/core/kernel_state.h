@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace agent_kernel::core {
@@ -19,6 +20,27 @@ enum class ControlState {
   kUserObserving,
   kUserActive,
 };
+
+// 页面视图卸载原因：决定卸载后所在 AgentSpace 的控制态流转。
+enum class UnmountReason {
+  kAgentDetach,
+  kUserClosedWindow,
+  kPageDestroyed,
+};
+
+// 当前 Ozone 平台是否支持真实顶层视图挂载。
+struct ViewMountCapability {
+  bool available = true;
+  std::string reason;
+};
+
+// 根据已解析的 Ozone 平台名称判断真实视图挂载能力（headless 或空视为不可用）。
+ViewMountCapability ResolveViewMountCapability(std::string_view ozone_platform);
+
+// 纯策略：计算单个页面停止视图挂载后，其所属空间应进入的控制态。
+ControlState ResolveControlStateAfterUnmount(ControlState current,
+                                             bool other_page_still_mounted,
+                                             UnmountReason reason);
 
 enum class RouteMode {
   kStrictTunnel,
@@ -52,6 +74,8 @@ struct PageInfo {
   std::string url;
   Viewport viewport;
   bool view_attached = false;
+  bool view_mounted = false;
+  bool view_interactive = false;
   uint64_t mount_count = 0;
   bool in_personal_tab_strip = false;  // Invariant: always false
   std::optional<OpenDialog> open_dialog;
@@ -124,6 +148,7 @@ struct OpStatus {
 class KernelState {
  public:
   KernelState();
+  ~KernelState();
 
   std::string CreateSpace(const std::string& name,
                           AuthMode auth_mode,
@@ -152,6 +177,12 @@ class KernelState {
       const std::string& caller_agent_id,
       bool is_host) const;
 
+  // 设置/查询当前运行时是否允许真实视图挂载。
+  void set_view_mount_available(bool available) {
+    view_mount_available_ = available;
+  }
+  bool view_mount_available() const { return view_mount_available_; }
+
   // Hot-mount into AgentSpaceWindow WebView (zero-copy) or detach to dock.
   OpStatus AttachView(const std::string& page_id,
                       bool interactive,
@@ -161,8 +192,15 @@ class KernelState {
                       PageInfo* out_page = nullptr,
                       ControlState* out_state = nullptr);
 
-  OpStatus RequestTakeover(const std::string& space_id);
+  OpStatus RequestTakeover(
+      const std::string& space_id,
+      const std::optional<std::string>& page_id = std::nullopt);
   OpStatus ReleaseTakeover(const std::string& space_id);
+
+  // 人类主动关闭视图窗口后的状态收口（与 Chromium 侧 OnViewWindowClosed 对齐）。
+  OpStatus NotifyViewWindowClosed(const std::string& page_id,
+                                  ControlState* out_state = nullptr,
+                                  std::string* out_space_id = nullptr);
 
   // Multi-agent Waiting Room, exclusive page lease, persistent-open pool, and
   // crash-safe disconnect/heartbeat/PID recovery.
@@ -256,6 +294,7 @@ class KernelState {
  private:
   void RefreshAgentStates();
 
+  bool view_mount_available_ = true;
   uint64_t next_space_seq_ = 1;
   uint64_t next_page_seq_ = 1;
   uint64_t next_agent_seq_ = 1;

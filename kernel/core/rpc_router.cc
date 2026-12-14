@@ -387,6 +387,7 @@ std::string SerializePage(const PageInfo& p) {
       << ",\"viewport\":{\"width\":" << p.viewport.width
       << ",\"height\":" << p.viewport.height << "}"
       << ",\"viewAttached\":" << (p.view_attached ? "true" : "false")
+      << ",\"viewMounted\":" << (p.view_mounted ? "true" : "false")
       << ",\"mountCount\":" << p.mount_count
       << ",\"hasOpenDialog\":" << (p.open_dialog.has_value() ? "true" : "false")
       << ",\"assignedAgentId\":" << EscapeJson(p.assigned_agent_id)
@@ -544,6 +545,33 @@ OpStatus RpcRouter::NotifyTunnelHealth(const std::string& scope, bool healthy) {
   return OpStatus::Ok();
 }
 
+void RpcRouter::SetViewMountAvailable(bool available) {
+  std::lock_guard<std::mutex> lock(mu_);
+  state_.set_view_mount_available(available);
+}
+
+bool RpcRouter::view_mount_available() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return state_.view_mount_available();
+}
+
+OpStatus RpcRouter::NotifyViewWindowClosed(const std::string& page_id) {
+  ControlState next = ControlState::kAgentRunning;
+  std::string space_id;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto st = state_.NotifyViewWindowClosed(page_id, &next, &space_id);
+    if (!st.ok) return st;
+  }
+  std::ostringstream oss;
+  oss << "{\"spaceId\":" << EscapeJson(space_id)
+      << ",\"pageId\":" << EscapeJson(page_id)
+      << ",\"controlState\":" << EscapeJson(ControlStateToString(next))
+      << ",\"reason\":\"view_closed_by_user\"}";
+  EmitEvent("takeover.changed", oss.str());
+  return OpStatus::Ok();
+}
+
 void RpcRouter::OnClientDisconnected(uint64_t connection_id) {
   std::string agent_id;
   std::vector<std::string> released;
@@ -642,13 +670,16 @@ std::string RpcRouter::HandleClientRequestJson(
 
     if (method == "agent.capabilities") {
       const bool is_daemon = (runtime_mode_ == RuntimeMode::kDaemon);
+      const bool view_mount_ok = state_.view_mount_available();
       std::ostringstream oss;
       oss << "{\"protocolVersion\":\"0.1.0\","
           << "\"chromiumVersion\":\"158.0.8127.36-cpp-core\","
           << "\"runtimeMode\":" << (is_daemon ? "\"daemon\"" : "\"desktop\"")
           << ",\"windowShownByDefault\":" << (is_daemon ? "false" : "true")
+          << ",\"viewMountAvailable\":" << (view_mount_ok ? "true" : "false")
           << ",\"features\":[\"dual-mode-auth\",\"detached-agent-space\","
-          << "\"hot-view-mount\",\"non-blocking-dialogs\","
+          << (view_mount_ok ? "\"hot-view-mount\"," : "")
+          << "\"non-blocking-dialogs\","
           << "\"independent-vpn-tunnel\",\"ipv6-optimization\",\"webmcp-ready\","
           << "\"windowless-daemon\",\"credential-payment-guard\","
           << "\"multi-agent-waiting-room\",\"exclusive-page-lease\","
@@ -980,6 +1011,7 @@ std::string RpcRouter::HandleClientRequestJson(
         std::ostringstream oss;
         oss << "{\"pageId\":" << EscapeJson(page.page_id)
             << ",\"viewAttached\":true"
+            << ",\"viewMounted\":" << (page.view_mounted ? "true" : "false")
             << ",\"controlState\":" << EscapeJson(ControlStateToString(cstate))
             << ",\"mountCount\":" << page.mount_count << "}";
         reply = MakeOkReply(id, oss.str());
@@ -996,6 +1028,7 @@ std::string RpcRouter::HandleClientRequestJson(
         std::ostringstream oss;
         oss << "{\"pageId\":" << EscapeJson(page.page_id)
             << ",\"viewAttached\":false"
+            << ",\"viewMounted\":false"
             << ",\"controlState\":" << EscapeJson(ControlStateToString(cstate))
             << "}";
         reply = MakeOkReply(id, oss.str());
@@ -1003,13 +1036,24 @@ std::string RpcRouter::HandleClientRequestJson(
     } else if (method == "takeover.request") {
       std::string sid =
           params.Get("spaceId") ? params.Get("spaceId")->AsString() : "";
-      auto st = state_.RequestTakeover(sid);
+      std::optional<std::string> pid;
+      if (const auto* p = params.Get("pageId"); p && p->IsString() && !p->AsString().empty()) {
+        pid = p->AsString();
+      }
+      auto st = state_.RequestTakeover(sid, pid);
       if (!st.ok) {
         reply = MakeErrorReply(id, st.error_code, st.message);
       } else {
+        bool mounted = false;
+        if (pid.has_value()) {
+          if (auto pinfo = state_.GetPage(*pid); pinfo.has_value()) {
+            mounted = pinfo->view_mounted;
+          }
+        }
         reply = MakeOkReply(
             id, "{\"spaceId\":" + EscapeJson(sid) +
-                    ",\"controlState\":\"USER_ACTIVE\"}");
+                    ",\"controlState\":\"USER_ACTIVE\",\"viewMounted\":" +
+                    (mounted ? "true" : "false") + "}");
       }
     } else if (method == "takeover.release") {
       std::string sid =
@@ -1074,13 +1118,15 @@ std::string RpcRouter::HandleClientRequestJson(
         if (sec.verdict == SecurityVerdict::kDenyDomain) {
           reply = MakeErrorReply(id, "ERR_DOMAIN_DENIED", sec.message);
         } else if (sec.verdict == SecurityVerdict::kRequireHumanTakeover) {
-          state_.RequestTakeover(page->space_id);
-          pending_event_name = "takeover.changed";
-          pending_event_params =
-              "{\"spaceId\":" + EscapeJson(page->space_id) +
-              ",\"pageId\":" + EscapeJson(pid) +
-              ",\"reason\":" + EscapeJson(sec.reason) +
-              ",\"controlState\":\"USER_ACTIVE\"}";
+          auto tk_st = state_.RequestTakeover(page->space_id, pid);
+          if (tk_st.ok) {
+            pending_event_name = "takeover.changed";
+            pending_event_params =
+                "{\"spaceId\":" + EscapeJson(page->space_id) +
+                ",\"pageId\":" + EscapeJson(pid) +
+                ",\"reason\":" + EscapeJson(sec.reason) +
+                ",\"controlState\":\"USER_ACTIVE\"}";
+          }
           reply = MakeErrorReply(id, "ERR_SENSITIVE_ACTION_REQUIRES_HUMAN",
                                  sec.message);
         } else {

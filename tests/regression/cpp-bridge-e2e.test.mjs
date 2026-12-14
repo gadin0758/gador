@@ -14,8 +14,8 @@ const REPO_ROOT = path.resolve(
 );
 const DAEMON_BIN = path.join(REPO_ROOT, "build/agent_kernel_daemon");
 
-async function startCppDaemon(socketPath) {
-  const proc = spawn(DAEMON_BIN, [socketPath], {
+async function startCppDaemon(socketPath, extraArgs = []) {
+  const proc = spawn(DAEMON_BIN, [socketPath, ...extraArgs], {
     stdio: ["ignore", "pipe", "pipe"],
   });
 
@@ -60,7 +60,7 @@ test("Cross-Language E2E Gate: Real C++20 POSIX UDS daemon <-> Node protocol cli
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gador-cpp-e2e-"));
   const socketPath = path.join(tmpDir, "ctl.sock");
-  const daemon = await startCppDaemon(socketPath);
+  const daemon = await startCppDaemon(socketPath, ["--view-mount-available"]);
   const client = new AgentKernelClient({ socketPath });
 
   t.after(async () => {
@@ -80,6 +80,8 @@ test("Cross-Language E2E Gate: Real C++20 POSIX UDS daemon <-> Node protocol cli
   assert.ok(caps.chromiumVersion.includes("158.0.8127.36"));
   assert.equal(caps.runtimeMode, "daemon");
   assert.equal(caps.windowShownByDefault, false);
+  assert.equal(caps.viewMountAvailable, true);
+  assert.ok(caps.features.includes("hot-view-mount"));
   assert.ok(caps.features.includes("windowless-daemon"));
   assert.deepEqual(caps.authModes, ["shared", "private"]);
 
@@ -103,11 +105,13 @@ test("Cross-Language E2E Gate: Real C++20 POSIX UDS daemon <-> Node protocol cli
   for (let i = 1; i <= 50; i++) {
     const a = await client.attachView(pShared.pageId, false);
     assert.equal(a.viewAttached, true);
+    assert.equal(a.viewMounted, true);
     assert.equal(a.mountCount, i);
     assert.equal(a.controlState, "USER_OBSERVING");
 
     const d = await client.detachView(pShared.pageId);
     assert.equal(d.viewAttached, false);
+    assert.equal(d.viewMounted, false);
     assert.equal(d.controlState, "AGENT_RUNNING");
   }
 
@@ -156,4 +160,49 @@ test("Cross-Language E2E Gate: Real C++20 POSIX UDS daemon <-> Node protocol cli
 
   await client.closeSpace(shared.spaceId);
   await client.closeSpace(priv.spaceId);
+});
+
+test("Cross-Language E2E Gate: Standalone C++ daemon honestly reports ERR_VIEW_MOUNT_UNAVAILABLE by default", async (t) => {
+  assert.ok(
+    fs.existsSync(DAEMON_BIN),
+    `Missing compiled C++ daemon at ${DAEMON_BIN}; run 'npm run test:cpp' first`
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gador-cpp-hl-e2e-"));
+  const socketPath = path.join(tmpDir, "ctl.sock");
+  const daemon = await startCppDaemon(socketPath);
+  const client = new AgentKernelClient({ socketPath });
+
+  t.after(async () => {
+    await client.close();
+    await daemon.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await client.connect();
+
+  const caps = await client.capabilities();
+  assert.equal(caps.viewMountAvailable, false);
+  assert.ok(!caps.features.includes("hot-view-mount"));
+
+  const sp = await client.createSpace({ name: "hl-space", authMode: "shared" });
+  const pg = await client.openPage({ spaceId: sp.spaceId, url: "https://example.com" });
+
+  await assert.rejects(
+    () => client.attachView(pg.pageId, true),
+    (err) => err.code === "ERR_VIEW_MOUNT_UNAVAILABLE"
+  );
+  await assert.rejects(
+    () => client.requestTakeover(sp.spaceId, "2fa", pg.pageId),
+    (err) => err.code === "ERR_VIEW_MOUNT_UNAVAILABLE"
+  );
+
+  const spaces = await client.listSpaces();
+  assert.equal(spaces.spaces.find((s) => s.spaceId === sp.spaceId)?.controlState, "AGENT_RUNNING");
+  const pages = await client.listPages(sp.spaceId);
+  assert.equal(pages.pages[0].viewAttached, false);
+  assert.equal(pages.pages[0].viewMounted, false);
+  assert.equal(pages.pages[0].mountCount, 0);
+
+  await client.closeSpace(sp.spaceId);
 });

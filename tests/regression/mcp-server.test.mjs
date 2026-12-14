@@ -14,8 +14,8 @@ const REPO_ROOT = path.resolve(
 const DAEMON_BIN = path.join(REPO_ROOT, "build/agent_kernel_daemon");
 const MCP_ENTRY = path.join(REPO_ROOT, "clients/mcp-server/index.mjs");
 
-async function startCppDaemon(socketPath) {
-  const proc = spawn(DAEMON_BIN, [socketPath], {
+async function startCppDaemon(socketPath, extraArgs = []) {
+  const proc = spawn(DAEMON_BIN, [socketPath, ...extraArgs], {
     stdio: ["ignore", "pipe", "pipe"],
   });
   await new Promise((resolve, reject) => {
@@ -116,7 +116,7 @@ test("MCP Server E2E Gate: stdio MCP <-> real C++20 POSIX UDS kernel daemon (Too
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gador-mcp-e2e-"));
   const socketPath = path.join(tmpDir, "ctl.sock");
-  const daemon = await startCppDaemon(socketPath);
+  const daemon = await startCppDaemon(socketPath, ["--view-mount-available"]);
   const mcp = createMcpStdioHarness(socketPath);
 
   t.after(async () => {

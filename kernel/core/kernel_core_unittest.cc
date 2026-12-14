@@ -1150,6 +1150,198 @@ void TestProcessTreePssReadsRealProc() {
             << ")\n";
 }
 
+void TestResolveViewMountCapability() {
+  // headless 与空平台名视为不可挂载，且必须给出非空原因。
+  auto hl = ResolveViewMountCapability("headless");
+  assert(!hl.available);
+  assert(!hl.reason.empty());
+
+  auto empty = ResolveViewMountCapability("");
+  assert(!empty.available);
+  assert(!empty.reason.empty());
+
+  // 真实显示平台（wayland / x11 / wayland-gtk 等）应判定为可挂载且无错误原因。
+  for (std::string_view plat : {"wayland", "x11", "wayland-gtk", "drm"}) {
+    auto cap = ResolveViewMountCapability(plat);
+    assert(cap.available);
+    assert(cap.reason.empty());
+  }
+  std::cout << "[PASS] ResolveViewMountCapability policy\n";
+}
+
+void TestResolveControlStateAfterUnmountTruthTable() {
+  // 同空间仍有其他页面处于挂载态时，任何卸载原因都不改变控制态。
+  for (ControlState cur : {ControlState::kAgentRunning,
+                           ControlState::kUserObserving,
+                           ControlState::kUserActive}) {
+    for (UnmountReason reason : {UnmountReason::kAgentDetach,
+                                 UnmountReason::kUserClosedWindow,
+                                 UnmountReason::kPageDestroyed}) {
+      assert(ResolveControlStateAfterUnmount(cur, true, reason) == cur);
+    }
+  }
+
+  // 人类主动关闭最后一个窗口：无论之前处于何种状态均交还 AGENT_RUNNING。
+  assert(ResolveControlStateAfterUnmount(ControlState::kUserActive, false,
+                                         UnmountReason::kUserClosedWindow) ==
+         ControlState::kAgentRunning);
+  assert(ResolveControlStateAfterUnmount(ControlState::kUserObserving, false,
+                                         UnmountReason::kUserClosedWindow) ==
+         ControlState::kAgentRunning);
+  assert(ResolveControlStateAfterUnmount(ControlState::kAgentRunning, false,
+                                         UnmountReason::kUserClosedWindow) ==
+         ControlState::kAgentRunning);
+
+  // Agent 主动 detach 或页面销毁：USER_OBSERVING 回到 AGENT_RUNNING，USER_ACTIVE 保持不变。
+  for (UnmountReason reason :
+       {UnmountReason::kAgentDetach, UnmountReason::kPageDestroyed}) {
+    assert(ResolveControlStateAfterUnmount(ControlState::kUserObserving, false,
+                                           reason) ==
+           ControlState::kAgentRunning);
+    assert(ResolveControlStateAfterUnmount(ControlState::kUserActive, false,
+                                           reason) ==
+           ControlState::kUserActive);
+    assert(ResolveControlStateAfterUnmount(ControlState::kAgentRunning, false,
+                                           reason) ==
+           ControlState::kAgentRunning);
+  }
+  std::cout << "[PASS] ResolveControlStateAfterUnmount truth table\n";
+}
+
+void TestViewMountUnavailableNoMutationAndUserClose() {
+  KernelState state;
+  const std::string sid = state.CreateSpace("vm-space", AuthMode::kShared);
+  PageInfo p1;
+  assert(state.OpenPage(sid, "https://example.com", std::nullopt, &p1).ok);
+  assert(!p1.view_attached);
+  assert(!p1.view_mounted);
+
+  // 不可挂载时：AttachView 与带 pageId 的 RequestTakeover 均报错且绝不修改状态。
+  state.set_view_mount_available(false);
+  auto st_attach = state.AttachView(p1.page_id, true);
+  assert(!st_attach.ok);
+  assert(st_attach.error_code == "ERR_VIEW_MOUNT_UNAVAILABLE");
+  auto p1_after = state.GetPage(p1.page_id);
+  assert(p1_after.has_value());
+  assert(!p1_after->view_attached);
+  assert(!p1_after->view_mounted);
+  assert(p1_after->mount_count == 0);
+  assert(state.GetSpace(sid)->control_state == ControlState::kAgentRunning);
+
+  auto st_tk_page = state.RequestTakeover(sid, p1.page_id);
+  assert(!st_tk_page.ok);
+  assert(st_tk_page.error_code == "ERR_VIEW_MOUNT_UNAVAILABLE");
+  assert(state.GetSpace(sid)->control_state == ControlState::kAgentRunning);
+  assert(!state.GetPage(p1.page_id)->view_mounted);
+
+  // 不带 pageId 的 RequestTakeover 在不可挂载时仍保持既有行为（进入 USER_ACTIVE）。
+  assert(state.RequestTakeover(sid).ok);
+  assert(state.GetSpace(sid)->control_state == ControlState::kUserActive);
+  assert(state.ReleaseTakeover(sid).ok);
+  assert(state.GetSpace(sid)->control_state == ControlState::kAgentRunning);
+
+  // 开启可挂载后：AttachView -> NotifyViewWindowClosed 应释放挂载并回到 AGENT_RUNNING。
+  state.set_view_mount_available(true);
+  PageInfo attached;
+  ControlState cs = ControlState::kAgentRunning;
+  assert(state.AttachView(p1.page_id, true, &attached, &cs).ok);
+  assert(attached.view_attached);
+  assert(attached.view_mounted);
+  assert(attached.view_interactive);
+  assert(attached.mount_count == 1);
+  assert(cs == ControlState::kUserActive);
+
+  ControlState after_close = ControlState::kUserActive;
+  std::string closed_sid;
+  assert(state.NotifyViewWindowClosed(p1.page_id, &after_close, &closed_sid).ok);
+  assert(closed_sid == sid);
+  assert(after_close == ControlState::kAgentRunning);
+  auto p1_closed = state.GetPage(p1.page_id);
+  assert(!p1_closed->view_attached);
+  assert(!p1_closed->view_mounted);
+  assert(!p1_closed->view_interactive);
+  assert(state.GetSpace(sid)->control_state == ControlState::kAgentRunning);
+
+  // 跨空间 RequestTakeover 必须被拒绝且零副作用。
+  const std::string sid2 = state.CreateSpace("vm-space-2", AuthMode::kShared);
+  auto st_cross = state.RequestTakeover(sid2, p1.page_id);
+  assert(!st_cross.ok);
+  assert(st_cross.error_code == "ERR_TARGET_OUT_OF_SCOPE");
+  assert(state.GetSpace(sid2)->control_state == ControlState::kAgentRunning);
+  assert(!state.GetPage(p1.page_id)->view_mounted);
+
+  // ClosePage 销毁唯一观察态页面后，空间应自动从 USER_OBSERVING 降回 AGENT_RUNNING；
+  // 若同空间仍有另一挂载页，则保持 USER_OBSERVING。
+  PageInfo p2;
+  assert(state.OpenPage(sid, "https://example.org", std::nullopt, &p2).ok);
+  assert(state.AttachView(p1.page_id, false).ok);
+  assert(state.AttachView(p2.page_id, false).ok);
+  assert(state.GetSpace(sid)->control_state == ControlState::kUserObserving);
+  assert(state.ClosePage(p1.page_id).ok);
+  assert(state.GetSpace(sid)->control_state == ControlState::kUserObserving);
+  assert(state.ClosePage(p2.page_id).ok);
+  assert(state.GetSpace(sid)->control_state == ControlState::kAgentRunning);
+  std::cout << "[PASS] KernelState view-mount unavailable & user-close invariants\n";
+}
+
+void TestRpcRouterViewMountCapabilitiesAndErrors() {
+  std::vector<std::string> events;
+  RpcRouter router([&events](const std::string& ev) { events.push_back(ev); },
+                   RuntimeMode::kDaemon);
+  router.SetViewMountAvailable(false);
+
+  // 1. capabilities 诚实声明 viewMountAvailable:false 且不含 hot-view-mount。
+  std::string cap_reply =
+      router.HandleRequestJson(R"({"id":1,"method":"agent.capabilities"})");
+  assert(cap_reply.find(R"("viewMountAvailable":false)") != std::string::npos);
+  assert(cap_reply.find(R"("hot-view-mount")") == std::string::npos);
+
+  // 2. 创建空间和页面，验证 page.list 包含 viewMounted:false。
+  std::string sp_reply = router.HandleRequestJson(
+      R"({"id":2,"method":"space.create","params":{"name":"hl","authMode":"shared"}})");
+  assert(sp_reply.find(R"("spaceId":"sp_1")") != std::string::npos);
+  std::string pg_reply = router.HandleRequestJson(
+      R"({"id":3,"method":"page.open","params":{"spaceId":"sp_1","url":"https://example.com"}})");
+  assert(pg_reply.find(R"("pageId":"pg_1")") != std::string::npos);
+  assert(pg_reply.find(R"("viewMounted":false)") != std::string::npos);
+
+  std::string list_reply = router.HandleRequestJson(
+      R"({"id":4,"method":"page.list","params":{"spaceId":"sp_1"}})");
+  assert(list_reply.find(R"("viewMounted":false)") != std::string::npos);
+
+  // 3. page.attachView 与带 pageId 的 takeover.request 均返回 ERR_VIEW_MOUNT_UNAVAILABLE，无事件。
+  events.clear();
+  std::string attach_reply = router.HandleRequestJson(
+      R"({"id":5,"method":"page.attachView","params":{"pageId":"pg_1","interactive":true}})");
+  assert(attach_reply.find("ERR_VIEW_MOUNT_UNAVAILABLE") != std::string::npos);
+  assert(events.empty());
+
+  std::string tk_reply = router.HandleRequestJson(
+      R"({"id":6,"method":"takeover.request","params":{"spaceId":"sp_1","pageId":"pg_1","reason":"2fa"}})");
+  assert(tk_reply.find("ERR_VIEW_MOUNT_UNAVAILABLE") != std::string::npos);
+  assert(events.empty());
+
+  // 4. 开启可挂载后，验证 capabilities、attachView、NotifyViewWindowClosed 发射带 reason 的事件。
+  router.SetViewMountAvailable(true);
+  std::string cap_ok =
+      router.HandleRequestJson(R"({"id":7,"method":"agent.capabilities"})");
+  assert(cap_ok.find(R"("viewMountAvailable":true)") != std::string::npos);
+  assert(cap_ok.find(R"("hot-view-mount")") != std::string::npos);
+
+  std::string attach_ok = router.HandleRequestJson(
+      R"({"id":8,"method":"page.attachView","params":{"pageId":"pg_1","interactive":true}})");
+  assert(attach_ok.find(R"("viewMounted":true)") != std::string::npos);
+  assert(attach_ok.find(R"("controlState":"USER_ACTIVE")") != std::string::npos);
+
+  events.clear();
+  assert(router.NotifyViewWindowClosed("pg_1").ok);
+  assert(events.size() == 1);
+  assert(events[0].find(R"("event":"takeover.changed")") != std::string::npos);
+  assert(events[0].find(R"("controlState":"AGENT_RUNNING")") != std::string::npos);
+  assert(events[0].find(R"("reason":"view_closed_by_user")") != std::string::npos);
+  std::cout << "[PASS] RpcRouter view-mount capabilities, errors & user-close event\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1170,6 +1362,10 @@ int main() {
   TestProcessTreePssPpidFallbackAndJunk();
   TestProcessTreePssUnreadableAndCycles();
   TestProcessTreePssReadsRealProc();
+  TestResolveViewMountCapability();
+  TestResolveControlStateAfterUnmountTruthTable();
+  TestViewMountUnavailableNoMutationAndUserClose();
+  TestRpcRouterViewMountCapabilitiesAndErrors();
   std::cout << "ALL C++20 KERNEL CORE TESTS PASSED.\n";
   return 0;
 }

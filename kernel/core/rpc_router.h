@@ -29,6 +29,8 @@ class RpcRouter {
 
   void SetRuntimeMode(RuntimeMode mode);
   RuntimeMode runtime_mode() const;
+  void SetViewMountAvailable(bool available);
+  bool view_mount_available() const;
 
   // Thread-safe RPC entrypoint invoked by UdsPosixServer workers.
   std::string HandleRequestJson(const std::string& request_json);
@@ -48,6 +50,7 @@ class RpcRouter {
                                PageInfo* out_page = nullptr);
   OpStatus NotifyDialogOpened(const std::string& page_id, OpenDialog dialog);
   OpStatus NotifyTunnelHealth(const std::string& scope, bool healthy);
+  OpStatus NotifyViewWindowClosed(const std::string& page_id);
 
  private:
   void EmitEvent(const std::string& event_name, const std::string& params_json);

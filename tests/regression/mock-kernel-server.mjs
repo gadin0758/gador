@@ -92,6 +92,7 @@ export class MockAgentKernelServer {
       url: targetUrl,
       viewport: { ...source.viewport },
       viewAttached: false,
+      viewMounted: false,
       mountCount: 0,
       openDialog: null,
       openerPageId: sourcePageId,
@@ -221,6 +222,7 @@ export class MockAgentKernelServer {
           chromiumVersion: "158.0.8127.36-mock",
           runtimeMode: "daemon",
           windowShownByDefault: false,
+          viewMountAvailable: true,
           features: [
             "dual-mode-auth",
             "detached-agent-space",
@@ -302,6 +304,7 @@ export class MockAgentKernelServer {
           url: params.url || "about:blank",
           viewport,
           viewAttached: false,
+          viewMounted: false,
           mountCount: 0,
           openDialog: null,
           inPersonalTabStrip: false,
@@ -319,6 +322,7 @@ export class MockAgentKernelServer {
           url: page.url,
           viewport: page.viewport,
           viewAttached: page.viewAttached,
+          viewMounted: page.viewMounted,
         };
       }
 
@@ -331,6 +335,7 @@ export class MockAgentKernelServer {
             url: p.url,
             viewport: p.viewport,
             viewAttached: p.viewAttached,
+            viewMounted: Boolean(p.viewMounted),
             hasOpenDialog: Boolean(p.openDialog),
           }));
         return { pages };
@@ -354,6 +359,7 @@ export class MockAgentKernelServer {
         if (!page) this.#fail("ERR_PAGE_NOT_FOUND", "Page not found");
         const space = this.spaces.get(page.spaceId);
         page.viewAttached = true;
+        page.viewMounted = true;
         page.mountCount += 1;
         space.controlState = params.interactive
           ? "USER_ACTIVE"
@@ -368,6 +374,7 @@ export class MockAgentKernelServer {
         return {
           pageId: page.pageId,
           viewAttached: page.viewAttached,
+          viewMounted: page.viewMounted,
           controlState: space.controlState,
           mountCount: page.mountCount,
         };
@@ -378,12 +385,14 @@ export class MockAgentKernelServer {
         if (!page) this.#fail("ERR_PAGE_NOT_FOUND", "Page not found");
         const space = this.spaces.get(page.spaceId);
         page.viewAttached = false;
+        page.viewMounted = false;
         if (space.controlState === "USER_OBSERVING") {
           space.controlState = "AGENT_RUNNING";
         }
         return {
           pageId: page.pageId,
           viewAttached: page.viewAttached,
+          viewMounted: page.viewMounted,
           controlState: space.controlState,
         };
       }
@@ -391,6 +400,14 @@ export class MockAgentKernelServer {
       case "takeover.request": {
         const space = this.spaces.get(params.spaceId);
         if (!space) this.#fail("ERR_SPACE_NOT_FOUND", "Space not found");
+        let viewMounted = false;
+        if (params.pageId) {
+          const page = this.pages.get(params.pageId);
+          if (!page) this.#fail("ERR_PAGE_NOT_FOUND", "Page not found");
+          page.viewAttached = true;
+          page.viewMounted = true;
+          viewMounted = true;
+        }
         space.controlState = "USER_ACTIVE";
         this.broadcast("takeover.changed", {
           spaceId: space.spaceId,
@@ -398,7 +415,11 @@ export class MockAgentKernelServer {
           reason: params.reason || "user_requested",
           controlState: space.controlState,
         });
-        return { spaceId: space.spaceId, controlState: space.controlState };
+        return {
+          spaceId: space.spaceId,
+          controlState: space.controlState,
+          viewMounted,
+        };
       }
 
       case "takeover.release": {

@@ -35,6 +35,8 @@ source_set("agent_kernel") {
     "ui/agent_dock_button.h",
     "ui/agent_space_window.cc",
     "ui/agent_space_window.h",
+    "ui/agent_view_window.cc",
+    "ui/agent_view_window.h",
     "ui/gador_ai_aura_overlay.cc",
     "ui/gador_ai_aura_overlay.h",
     "ui/gador_native_ui_config.cc",
@@ -71,6 +73,7 @@ source_set("agent_kernel") {
       "//ui/aura",
       "//ui/base/ime",
       "//ui/compositor",
+      "//ui/ozone",
     ]
   }
 }

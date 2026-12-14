@@ -26,6 +26,7 @@
     "ERR_HOST_ASSIGNMENT_REQUIRED",
     "ERR_HOST_ONLY_METHOD",
     "ERR_CROSS_DOMAIN_REQUIRES_HOST_APPROVAL",
+    "ERR_VIEW_MOUNT_UNAVAILABLE",
     "ERR_INTERNAL"
   ],
   "enums": {
@@ -51,6 +52,7 @@
         "chromiumVersion": "string",
         "runtimeMode": "RuntimeMode",
         "windowShownByDefault": "boolean",
+        "viewMountAvailable": "boolean",
         "features": "string[]",
         "authModes": ["shared", "private"],
         "networkPolicies": ["strict_tunnel", "direct_only", "custom"]
@@ -163,7 +165,8 @@
         "spaceId": "string",
         "url": "string",
         "viewport": "{ width: number, height: number }",
-        "viewAttached": "boolean"
+        "viewAttached": "boolean",
+        "viewMounted": "boolean"
       }
     },
     "page.list": {
@@ -175,14 +178,14 @@
       "result": { "closed": "boolean" }
     },
     "page.attachView": {
-      "description": "Hot-mount the page WebContents into the expandable AgentSpaceWindow WebView (zero-copy, live observable/interactive).",
+      "description": "Hot-mount the page WebContents into a dedicated top-level AgentViewWindow (zero-copy, live observable/interactive). Returns ERR_VIEW_MOUNT_UNAVAILABLE on headless Ozone.",
       "params": { "pageId": "string", "interactive": "boolean?" },
-      "result": { "pageId": "string", "viewAttached": "boolean", "controlState": "ControlState", "mountCount": "number" }
+      "result": { "pageId": "string", "viewAttached": "boolean", "viewMounted": "boolean", "controlState": "ControlState", "mountCount": "number" }
     },
     "page.detachView": {
-      "description": "Unmount the page WebContents back to background execution (collapsed dock button mode).",
+      "description": "Unmount the page WebContents from AgentViewWindow back to background offscreen execution.",
       "params": { "pageId": "string" },
-      "result": { "pageId": "string", "viewAttached": "boolean", "controlState": "ControlState" }
+      "result": { "pageId": "string", "viewAttached": "boolean", "viewMounted": "boolean", "controlState": "ControlState" }
     },
     "page.listNativeTabs": {
       "description": "List native desktop browser tabs with their AI-controlled vs normal status (used by Overview).",
@@ -207,7 +210,7 @@
     "takeover.request": {
       "description": "Enter USER_ACTIVE control state (either user-initiated or agent-requested for 2FA/CAPTCHA/permission).",
       "params": { "spaceId": "string", "pageId": "string?", "reason": "string" },
-      "result": { "spaceId": "string", "controlState": "ControlState" }
+      "result": { "spaceId": "string", "controlState": "ControlState", "viewMounted": "boolean" }
     },
     "takeover.release": {
       "description": "Return control from USER_ACTIVE back to AGENT_RUNNING.",
