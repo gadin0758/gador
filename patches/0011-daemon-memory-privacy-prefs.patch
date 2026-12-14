@@ -1,0 +1,76 @@
+--- a/chrome/browser/prefs/chrome_command_line_pref_store.h
++++ b/chrome/browser/prefs/chrome_command_line_pref_store.h
+@@ -46,6 +46,10 @@
+   // Re-enables some ports that may have been disallowed for security reasons.
+   void ApplyExplicitlyAllowedPortSwitch();
+ 
++  // 在 --agent-daemon 守护模式下，仅在内存中关闭密码保存、自动登录、泄露检测与自动填充，
++  // 不写入磁盘 Preferences，确保与桌面模式共享 profile 时互不污染。
++  void ApplyAgentDaemonPrivacySwitches();
++
+   // Mappings of command line switches to prefs.
+   static const BooleanSwitchToPreferenceMapEntry boolean_switch_map_[];
+   static const SwitchToPreferenceMapEntry string_switch_map_[];
+--- a/chrome/browser/prefs/chrome_command_line_pref_store.cc
++++ b/chrome/browser/prefs/chrome_command_line_pref_store.cc
+@@ -20,8 +20,10 @@
+ #include "build/build_config.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/common/pref_names.h"
++#include "components/autofill/core/common/autofill_prefs.h"
+ #include "components/browser_sync/browser_sync_switches.h"
+ #include "components/language/core/browser/pref_names.h"
++#include "components/password_manager/core/common/password_manager_pref_names.h"
+ #include "components/proxy_config/proxy_config_dictionary.h"
+ #include "components/proxy_config/proxy_config_pref_names.h"
+ #include "components/safe_browsing/core/common/safe_browsing_prefs.h"
+@@ -114,6 +116,7 @@
+   ApplySSLSwitches();
+   ApplyBackgroundModeSwitches();
+   ApplyExplicitlyAllowedPortSwitch();
++  ApplyAgentDaemonPrivacySwitches();
+ }
+ 
+ ChromeCommandLinePrefStore::~ChromeCommandLinePrefStore() = default;
+@@ -212,3 +215,23 @@
+            base::Value(std::move(integer_list)),
+            WriteablePrefStore::DEFAULT_PREF_WRITE_FLAGS);
+ }
++
++void ChromeCommandLinePrefStore::ApplyAgentDaemonPrivacySwitches() {
++  // 仅在 Gador 守护模式（--agent-daemon）下于命令行 PrefStore（纯内存、优先级高于
++  // USER_STORE、永不写回磁盘 Preferences）覆盖密码管理与自动填充偏好，避免影响桌面模式。
++  constexpr char kAgentDaemonSwitch[] = "agent-daemon";
++  if (!command_line()->HasSwitch(kAgentDaemonSwitch)) {
++    return;
++  }
++
++  SetValue(password_manager::prefs::kCredentialsEnableService,
++           base::Value(false), WriteablePrefStore::DEFAULT_PREF_WRITE_FLAGS);
++  SetValue(password_manager::prefs::kCredentialsEnableAutosignin,
++           base::Value(false), WriteablePrefStore::DEFAULT_PREF_WRITE_FLAGS);
++  SetValue(password_manager::prefs::kPasswordLeakDetectionEnabled,
++           base::Value(false), WriteablePrefStore::DEFAULT_PREF_WRITE_FLAGS);
++  SetValue(autofill::prefs::kAutofillProfileEnabled, base::Value(false),
++           WriteablePrefStore::DEFAULT_PREF_WRITE_FLAGS);
++  SetValue(autofill::prefs::kAutofillCreditCardEnabled, base::Value(false),
++           WriteablePrefStore::DEFAULT_PREF_WRITE_FLAGS);
++}
+--- a/chrome/browser/prefs/BUILD.gn
++++ b/chrome/browser/prefs/BUILD.gn
+@@ -134,6 +134,7 @@
+     "//chrome/browser/ui/webui/policy",
+     "//chrome/browser/updates/announcement_notification",
+     "//chrome/browser/webauthn",
++    "//components/autofill/core/common",
+     "//components/blocked_content",
+     "//components/bookmarks/common",
+     "//components/breadcrumbs/core:status",
+@@ -175,6 +176,7 @@
+     "//components/optimization_guide/core:prediction",
+     "//components/page_info/core",
+     "//components/password_manager/core/browser",
++    "//components/password_manager/core/common",
+     "//components/payments/core",
+     "//components/performance_manager",
+     "//components/permissions",

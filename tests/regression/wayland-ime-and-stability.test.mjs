@@ -114,9 +114,10 @@ test("Wayland IME launcher flags: respects explicit X11 / headless / disable ove
     assert.ok(noIme.argv.includes("--ozone-platform=wayland"));
     assert.ok(!noIme.argv.includes("--enable-wayland-ime"));
 
-    // Windowless daemon mode omits desktop IME flags
+    // Windowless daemon mode omits desktop IME flags（显式钉住 headless；默认 auto 会按显示器选平台）
     const daemon = runLauncher(stub.launcher, [], {
       WAYLAND_DISPLAY: "wayland-1",
+      GADOR_DAEMON_DISPLAY: "headless",
     });
     assert.ok(daemon.argv.includes("--ozone-platform=headless"));
     assert.ok(!daemon.argv.includes("--enable-wayland-ime"));

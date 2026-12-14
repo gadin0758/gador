@@ -98,10 +98,15 @@ function assertNoPolicy(argv) {
   assert.ok(!argv.includes(NO_BG), `unexpected ${NO_BG} in: ${argv.join(" ")}`);
 }
 
+function assertNoDaemonPrivacyPolicy(argv) {
+  assert.ok(!argv.some((a) => a.includes("AutofillDisableFilling") || a.includes("ActorLogin")));
+}
+
 test("daemon extension policy: default windowless daemon keeps only module extensions", () => {
   const stub = createStubDist();
   try {
-    const raw = runLauncher(stub.launcher, [], {});
+    // 无参守护现在按 GADOR_DAEMON_DISPLAY 选平台（默认 auto），这里显式钉住 headless 以继续验证扩展策略
+    const raw = runLauncher(stub.launcher, [], { GADOR_DAEMON_DISPLAY: "headless" });
     assert.ok(raw.argv.includes("--agent-daemon"));
     assert.ok(raw.argv.includes("--ozone-platform=headless"));
     assertPolicy(raw.argv, stub.moduleExtensions);
@@ -131,14 +136,17 @@ test("daemon extension policy: desktop modes are unaffected", () => {
   try {
     const rawDesktop = runLauncher(stub.launcher, ["--raw-desktop"], { WAYLAND_DISPLAY: "wayland-1" });
     assertNoPolicy(rawDesktop.argv);
+    assertNoDaemonPrivacyPolicy(rawDesktop.argv);
     assert.ok(rawDesktop.argv.includes(`--load-extension=${stub.moduleExtensions}`));
 
     const wayland = runLauncher(stub.launcher, ["--ozone-platform=wayland"], { WAYLAND_DISPLAY: "wayland-1" });
     assertNoPolicy(wayland.argv);
+    assertNoDaemonPrivacyPolicy(wayland.argv);
 
     // --desktop 会先等本机控制面，最多等几秒，所以给足超时
     const desktop = runLauncher(stub.launcher, ["--desktop"], { WAYLAND_DISPLAY: "wayland-1" }, 30000);
     assertNoPolicy(desktop.argv);
+    assertNoDaemonPrivacyPolicy(desktop.argv);
     assert.ok(desktop.argv.includes(`--load-extension=${stub.moduleExtensions}`));
   } finally {
     stub.cleanup();
@@ -159,7 +167,10 @@ test("daemon extension policy: two-argument --ozone-platform headless is detecte
 test("daemon extension policy: GADOR_DAEMON_FULL_EXTENSIONS=1 restores all extensions", () => {
   const stub = createStubDist();
   try {
-    const raw = runLauncher(stub.launcher, [], { GADOR_DAEMON_FULL_EXTENSIONS: "1" });
+    const raw = runLauncher(stub.launcher, [], {
+      GADOR_DAEMON_DISPLAY: "headless",
+      GADOR_DAEMON_FULL_EXTENSIONS: "1",
+    });
     assert.ok(raw.argv.includes("--agent-daemon"));
     assertNoPolicy(raw.argv);
     assert.ok(raw.argv.includes(`--load-extension=${stub.moduleExtensions}`));
@@ -216,7 +227,7 @@ test("daemon extension policy: caller --disable-extensions-except is not duplica
 test("daemon extension policy: no module extensions still disables profile extensions", () => {
   const stub = createStubDist("");
   try {
-    const raw = runLauncher(stub.launcher, [], {});
+    const raw = runLauncher(stub.launcher, [], { GADOR_DAEMON_DISPLAY: "headless" });
     assertPolicy(raw.argv, "");
   } finally {
     stub.cleanup();

@@ -65,6 +65,9 @@ sync_path "$REPO_ROOT/clients/extension/" "$DIST_DIR/clients/extension/"
 sync_path "$REPO_ROOT/clients/plugin/" "$DIST_DIR/clients/plugin/"
 sync_path "$REPO_ROOT/clients/site-plugins/" "$DIST_DIR/clients/site-plugins/"
 sync_path "$REPO_ROOT/clients/skills/gador/" "$DIST_DIR/clients/skills/gador/"
+if [[ -d "$REPO_ROOT/clients/tray" ]]; then
+  sync_path "$REPO_ROOT/clients/tray/" "$DIST_DIR/clients/tray/"
+fi
 sync_path "$REPO_ROOT/modules/" "$DIST_DIR/modules/"
 if [ -d "$REPO_ROOT/assets" ]; then
   mkdir -p "$DIST_DIR/assets"
@@ -190,6 +193,31 @@ is_headless_daemon() {
   return 1
 }
 
+# 守护开关：显式要求「无窗口常驻」的调用方参数（扩展 / 内存策略仍只看 is_headless_daemon）。
+has_daemon_switch() {
+  for arg in "$@"; do
+    case "$arg" in
+      --agent-daemon|--no-startup-window) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# 调用方是否已经显式指定了 Ozone 平台（--ozone-platform=x 或 --ozone-platform x）。
+has_explicit_ozone_platform() {
+  local prev=""
+  for arg in "$@"; do
+    case "$arg" in
+      --ozone-platform|--ozone-platform=*) return 0 ;;
+    esac
+    if [ "$prev" = "--ozone-platform" ]; then
+      return 0
+    fi
+    prev="$arg"
+  done
+  return 1
+}
+
 # Headless daemon keeps only AI-relevant extensions (decided 2026-12-13):
 #   --disable-extensions-except  exempts only the module extensions, so profile-installed
 #                                third-party extensions are not loaded (component extensions always load)
@@ -265,6 +293,200 @@ daemon_mem_flags() {
   esac
 }
 
+# 守护模式显示策略（2026-12-14）：守护进程默认以「可显示」的无窗口态运行，
+# 这样 AI 之后可以按需热挂载出真实窗口；检测不到显示器时回退 headless。
+#   GADOR_DAEMON_DISPLAY=auto（默认） WAYLAND_DISPLAY 已设 → Wayland；
+#                              否则 $XDG_RUNTIME_DIR 里恰好存在一个 wayland-* socket
+#                              （socket 文件，忽略 .lock）→ 导出该 WAYLAND_DISPLAY 并用 Wayland；
+#                              否则 DISPLAY 已设 → X11；否则回退 headless（stderr 一行告警）
+#   headless                   与旧行为完全一致
+#   wayland / x11              强制对应平台
+# 调用方显式给出的 --ozone-platform 永远优先（本函数只在没有显式平台时被调用）。
+DAEMON_DISPLAY_FLAGS=()
+daemon_display_flags() {
+  DAEMON_DISPLAY_FLAGS=()
+  local mode="${GADOR_DAEMON_DISPLAY:-auto}"
+  case "$mode" in
+    auto | headless | wayland | x11) ;;
+    *)
+      echo "[gador] unknown GADOR_DAEMON_DISPLAY=${mode}, falling back to auto" >&2
+      mode="auto"
+      ;;
+  esac
+
+  local platform="$mode"
+  if [ "$mode" = "auto" ]; then
+    platform=""
+    if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+      platform="wayland"
+    else
+      local runtime="${XDG_RUNTIME_DIR:-}"
+      local count=0
+      local found=""
+      local entry
+      if [ -n "$runtime" ] && [ -d "$runtime" ]; then
+        for entry in "$runtime"/wayland-*; do
+          case "$entry" in
+            *.lock) continue ;;
+          esac
+          [ -S "$entry" ] || continue
+          count=$((count + 1))
+          found="${entry##*/}"
+        done
+      fi
+      if [ "$count" -eq 1 ]; then
+        export WAYLAND_DISPLAY="$found"
+        platform="wayland"
+      elif [ -n "${DISPLAY:-}" ]; then
+        platform="x11"
+      fi
+    fi
+  fi
+
+  case "$platform" in
+    wayland)
+      DAEMON_DISPLAY_FLAGS=(--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3)
+      ;;
+    x11)
+      DAEMON_DISPLAY_FLAGS=(--ozone-platform=x11)
+      ;;
+    *)
+      DAEMON_DISPLAY_FLAGS=(--ozone-platform=headless)
+      if [ "$mode" = "auto" ]; then
+        echo "[gador] no usable Wayland/X11 display detected, falling back to headless daemon (set GADOR_DAEMON_DISPLAY=wayland|x11|headless to override)" >&2
+      fi
+      ;;
+  esac
+}
+
+# 守护模式隐私与功能精简策略（2026-12-14）：
+#   GADOR_DAEMON_PRIVACY=on（默认） 关闭 Autofill 服务端通信/填充/地址导入与 Chromium 内置
+#                                   ActorLogin/ActorFormFilling，同时补齐 --no-first-run 与
+#                                   --no-default-browser-check（若调用方未传）。
+#   GADOR_DAEMON_PRIVACY=off        还原为不注入隐私精简特征与首次运行/默认浏览器开关。
+# 桌面模式不受影响；绝不注入 --enable-automation / --password-store / --headless / --import-passwords。
+DAEMON_PRIVACY_ENABLE_FEATURES=""
+DAEMON_PRIVACY_DISABLE_FEATURES=""
+DAEMON_PRIVACY_EXTRA_FLAGS=()
+daemon_privacy_flags() {
+  DAEMON_PRIVACY_ENABLE_FEATURES=""
+  DAEMON_PRIVACY_DISABLE_FEATURES=""
+  DAEMON_PRIVACY_EXTRA_FLAGS=()
+  local mode="${GADOR_DAEMON_PRIVACY:-on}"
+  case "$mode" in
+    off)
+      return 0
+      ;;
+    on) ;;
+    *)
+      echo "[gador] unknown GADOR_DAEMON_PRIVACY=${mode}, falling back to on" >&2
+      ;;
+  esac
+  DAEMON_PRIVACY_ENABLE_FEATURES="AutofillDisableFilling,AutofillDisableAddressImport"
+  DAEMON_PRIVACY_DISABLE_FEATURES="AutofillServerCommunication,ActorLogin,ActorLoginConflictingPermissionCleanup,ActorLoginLocalClassificationModel,ActorLoginSyncsPasswordPermissions,ActorFormFillingServiceEnableAddress,ActorFormFillingServiceEnableCreditCard,AutofillActorMode"
+  local has_no_first_run=0
+  local has_no_default_check=0
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --no-first-run) has_no_first_run=1 ;;
+      --no-default-browser-check) has_no_default_check=1 ;;
+    esac
+  done
+  if [ "$has_no_first_run" -eq 0 ]; then
+    DAEMON_PRIVACY_EXTRA_FLAGS+=(--no-first-run)
+  fi
+  if [ "$has_no_default_check" -eq 0 ]; then
+    DAEMON_PRIVACY_EXTRA_FLAGS+=(--no-default-browser-check)
+  fi
+}
+
+# Chromium 的 CommandLine 对重复 --enable-features / --disable-features 采用后覆盖前。
+# 守护路径将 IPv6 策略、守护隐私精简与调用方传入的特征列表合并去重，保证每种开关最多出现一次。
+join_unique_csv() {
+  local seen=","
+  local result=""
+  local chunk item
+  local -a parts=()
+  for chunk in "$@"; do
+    [ -n "$chunk" ] || continue
+    IFS=',' read -r -a parts <<< "$chunk"
+    for item in "${parts[@]}"; do
+      [ -n "$item" ] || continue
+      case "$seen" in
+        *,"$item",*) ;;
+        *)
+          seen="${seen}${item},"
+          if [ -n "$result" ]; then
+            result="${result},${item}"
+          else
+            result="$item"
+          fi
+          ;;
+      esac
+    done
+  done
+  printf '%s' "$result"
+}
+
+MERGED_FEATURE_FLAGS=()
+FILTERED_CALLER_ARGS=()
+merge_daemon_feature_flags() {
+  MERGED_FEATURE_FLAGS=()
+  FILTERED_CALLER_ARGS=()
+  local -a caller_enables=()
+  local -a caller_disables=()
+  local expect=""
+  local passthrough=0
+  local arg
+  for arg in "$@"; do
+    if [ "$passthrough" -eq 1 ]; then
+      FILTERED_CALLER_ARGS+=("$arg")
+      continue
+    fi
+    if [ -n "$expect" ]; then
+      if [ "$expect" = "enable" ]; then
+        caller_enables+=("$arg")
+      else
+        caller_disables+=("$arg")
+      fi
+      expect=""
+      continue
+    fi
+    case "$arg" in
+      --)
+        passthrough=1
+        FILTERED_CALLER_ARGS+=("$arg")
+        ;;
+      --enable-features=*)
+        caller_enables+=("${arg#--enable-features=}")
+        ;;
+      --enable-features)
+        expect="enable"
+        ;;
+      --disable-features=*)
+        caller_disables+=("${arg#--disable-features=}")
+        ;;
+      --disable-features)
+        expect="disable"
+        ;;
+      *)
+        FILTERED_CALLER_ARGS+=("$arg")
+        ;;
+    esac
+  done
+
+  local merged_enable merged_disable
+  merged_enable="$(join_unique_csv "$IPV6_ENABLE_FEATURES" "$DAEMON_PRIVACY_ENABLE_FEATURES" ${caller_enables[@]+"${caller_enables[@]}"})"
+  merged_disable="$(join_unique_csv "$IPV6_DISABLE_FEATURES" "$DAEMON_PRIVACY_DISABLE_FEATURES" ${caller_disables[@]+"${caller_disables[@]}"})"
+  if [ -n "$merged_enable" ]; then
+    MERGED_FEATURE_FLAGS+=(--enable-features="$merged_enable")
+  fi
+  if [ -n "$merged_disable" ]; then
+    MERGED_FEATURE_FLAGS+=(--disable-features="$merged_disable")
+  fi
+}
+
 MOD_EXTS="$(node "$ROOT/modules/cli.mjs" extensions 2>/dev/null || true)"
 MOD_EXT_FLAGS=()
 if [ -n "$MOD_EXTS" ]; then
@@ -289,13 +511,19 @@ if [ -z "$GADOR_IPV6_MODE" ] && [ -f "$GADOR_DATA_DIR/vpn/profiles.json" ]; then
 fi
 case "$GADOR_IPV6_MODE" in
   auto)
+    IPV6_ENABLE_FEATURES="HappyEyeballsV3,EnableIPv6ReachabilityOverride"
+    IPV6_DISABLE_FEATURES=""
     IPV6_OPT_FLAGS=(--enable-features=HappyEyeballsV3,EnableIPv6ReachabilityOverride)
     ;;
   prefer_ipv4)
+    IPV6_ENABLE_FEATURES="HappyEyeballsV3"
+    IPV6_DISABLE_FEATURES="EnableIPv6ReachabilityOverride"
     IPV6_OPT_FLAGS=(--enable-features=HappyEyeballsV3 --disable-features=EnableIPv6ReachabilityOverride)
     ;;
   *)
     # Default ("disable"): IPv6 off unless explicitly requested; HappyEyeballsV3 avoids dual-stack stalls.
+    IPV6_ENABLE_FEATURES="HappyEyeballsV3"
+    IPV6_DISABLE_FEATURES="EnableIPv6ReachabilityOverride"
     IPV6_OPT_FLAGS=(--enable-features=HappyEyeballsV3 --disable-features=EnableIPv6ReachabilityOverride)
     ;;
 esac
@@ -363,20 +591,64 @@ maybe_autostart_vpn() {
   (node "$ROOT/clients/cli/gador-ctl.mjs" vpn auto-apply --socket "$sock" >/dev/null 2>&1 &)
 }
 
+maybe_autostart_bg_tray() {
+  local target_data_dir="$1"
+  local sock_path="$2"
+  shift 2 || true
+  if [ "${GADOR_BG_TRAY:-1}" = "0" ]; then
+    return 0
+  fi
+  if [ ! -x "$ROOT/bin/gador-bg" ] || [ ! -f "$ROOT/clients/tray/gador-bg-window.py" ]; then
+    return 0
+  fi
+  local flag prev=""
+  for flag in ${DAEMON_DISPLAY_FLAGS[@]+"${DAEMON_DISPLAY_FLAGS[@]}"}; do
+    if [ "$flag" = "--ozone-platform=headless" ]; then
+      return 0
+    fi
+  done
+  for flag in "$@"; do
+    if [ "$flag" = "--ozone-platform=headless" ]; then
+      return 0
+    fi
+    if [ "$prev" = "--ozone-platform" ] && [ "$flag" = "headless" ]; then
+      return 0
+    fi
+    prev="$flag"
+  done
+  if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
+    return 0
+  fi
+  if command -v setsid >/dev/null 2>&1; then
+    (setsid -f "$ROOT/bin/gador-bg" --tray --data-dir "$target_data_dir" --socket "$sock_path" </dev/null >/dev/null 2>&1 &)
+  else
+    (nohup "$ROOT/bin/gador-bg" --tray --data-dir "$target_data_dir" --socket "$sock_path" </dev/null >/dev/null 2>&1 &)
+  fi
+}
+
 # Default to desktop windowless daemon mode unless --desktop or explicit engine flags are passed
 if [ $# -eq 0 ]; then
   maybe_autostart_vpn
   daemon_ext_flags "$(load_extension_value)"
   daemon_mem_flags
+  daemon_display_flags
+  daemon_privacy_flags
+  merge_daemon_feature_flags
+  SOCK="${AGENT_KERNEL_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/gador/ctl.sock}"
+  maybe_autostart_bg_tray "$GADOR_DATA_DIR" "$SOCK"
   exec "$ROOT/lib/gador-engine/gador-bin" \
     --agent-daemon \
-    --ozone-platform=headless \
+    "${DAEMON_DISPLAY_FLAGS[@]}" \
     --user-data-dir="$GADOR_DATA_DIR" \
     --class=gador \
-    "${IPV6_OPT_FLAGS[@]}" \
+    "${MERGED_FEATURE_FLAGS[@]}" \
     "${MOD_EXT_FLAGS[@]}" \
     "${DAEMON_EXT_FLAGS[@]}" \
-    "${DAEMON_MEM_FLAGS[@]}"
+    "${DAEMON_MEM_FLAGS[@]}" \
+    "${DAEMON_PRIVACY_EXTRA_FLAGS[@]}"
+elif [[ "${1:-}" == "--bg" || "${1:-}" == "--monitor" ]]; then
+  shift
+  exec "$ROOT/bin/gador-bg" "$@"
 elif [ "${1:-}" = "--desktop" ]; then
   shift
   SOCK="${AGENT_KERNEL_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/gador/ctl.sock}"
@@ -508,16 +780,31 @@ else
   if ! has_load_extension "$@" && [ "${#MOD_EXT_FLAGS[@]}" -gt 0 ]; then
     EXTRA_EXT=("${MOD_EXT_FLAGS[@]}")
   fi
-  configure_desktop_ime "$@"
+  if has_daemon_switch "$@" && ! has_explicit_ozone_platform "$@"; then
+    # 守护模式且调用方没有指定平台：由显示策略决定（桌面 IME 注入不再参与，避免平台参数互相打架）
+    daemon_display_flags
+  else
+    configure_desktop_ime "$@"
+  fi
   if is_headless_daemon "$@"; then
     daemon_ext_flags "$(load_extension_value "$@")" "$@"
     daemon_mem_flags
+    daemon_privacy_flags "$@"
+    merge_daemon_feature_flags "$@"
+    FEATURE_FLAGS=("${MERGED_FEATURE_FLAGS[@]}")
+    CALLER_ARGS=("${FILTERED_CALLER_ARGS[@]}")
+    TARGET_DATA_DIR="$(extract_user_data_dir "$@")"
+    SOCK="${AGENT_KERNEL_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/gador/ctl.sock}"
+    maybe_autostart_bg_tray "$TARGET_DATA_DIR" "$SOCK" "$@"
+  else
+    FEATURE_FLAGS=("${IPV6_OPT_FLAGS[@]}")
+    CALLER_ARGS=("$@")
   fi
   maybe_autostart_vpn
   if has_user_data_dir "$@"; then
-    exec "$ROOT/lib/gador-engine/gador-bin" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "${DAEMON_EXT_FLAGS[@]}" "${DAEMON_MEM_FLAGS[@]}" "$@"
+    exec "$ROOT/lib/gador-engine/gador-bin" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${FEATURE_FLAGS[@]}" "${EXTRA_EXT[@]}" "${DAEMON_EXT_FLAGS[@]}" "${DAEMON_MEM_FLAGS[@]}" "${DAEMON_DISPLAY_FLAGS[@]}" "${DAEMON_PRIVACY_EXTRA_FLAGS[@]}" "${CALLER_ARGS[@]}"
   else
-    exec "$ROOT/lib/gador-engine/gador-bin" --user-data-dir="$GADOR_DATA_DIR" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${IPV6_OPT_FLAGS[@]}" "${EXTRA_EXT[@]}" "${DAEMON_EXT_FLAGS[@]}" "${DAEMON_MEM_FLAGS[@]}" "$@"
+    exec "$ROOT/lib/gador-engine/gador-bin" --user-data-dir="$GADOR_DATA_DIR" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${FEATURE_FLAGS[@]}" "${EXTRA_EXT[@]}" "${DAEMON_EXT_FLAGS[@]}" "${DAEMON_MEM_FLAGS[@]}" "${DAEMON_DISPLAY_FLAGS[@]}" "${DAEMON_PRIVACY_EXTRA_FLAGS[@]}" "${CALLER_ARGS[@]}"
   fi
 fi
 EOF
@@ -560,6 +847,15 @@ exec node "$ROOT/modules/cli.mjs" "$@"
 EOF
 chmod +x "$DIST_DIR/bin/gador-mod"
 
+cat > "$DIST_DIR/bin/gador-bg" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SELF="$(readlink -f "$0")"
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+exec python3 "$ROOT/clients/tray/gador-bg-window.py" "$@"
+EOF
+chmod +x "$DIST_DIR/bin/gador-bg"
+
 echo "[OK] Packaged gador at: $DIST_DIR"
 echo "  - Windowless daemon: $DIST_DIR/bin/gador            (default: --agent-daemon)"
 echo "  - Desktop UI mode:   $DIST_DIR/bin/gador --desktop"
@@ -567,5 +863,6 @@ echo "  - Web Console Shell: $DIST_DIR/bin/gador-ui         (http://127.0.0.1:43
 echo "  - MCP Server:        $DIST_DIR/bin/gador-mcp"
 echo "  - Shell CLI:         $DIST_DIR/bin/gador-ctl"
 echo "  - Module Manager:    $DIST_DIR/bin/gador-mod        (custom modules & settings)"
+echo "  - Background Control:$DIST_DIR/bin/gador-bg         (tray & process control)"
 echo "  - Agent Plugin:      $DIST_DIR/clients/plugin/plugin.json"
 echo "  - Agent Skill:       $DIST_DIR/clients/skills/gador/SKILL.md"

@@ -104,7 +104,6 @@ async function ensureKernelSocketReady(socketPath) {
       bin,
       [
         "--agent-daemon",
-        "--ozone-platform=headless",
         `--user-data-dir=${gadorDataDir}`,
         `--agent-socket=${socketPath}`,
         "--class=gador",

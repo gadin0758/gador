@@ -24,6 +24,7 @@ ln -sfn "$INSTALL_HOME/bin/gador-ui" "$BIN_DIR/gador-ui"
 ln -sfn "$INSTALL_HOME/bin/gador-mcp" "$BIN_DIR/gador-mcp"
 ln -sfn "$INSTALL_HOME/bin/gador-ctl" "$BIN_DIR/gador-ctl"
 ln -sfn "$INSTALL_HOME/bin/gador-mod" "$BIN_DIR/gador-mod"
+ln -sfn "$INSTALL_HOME/bin/gador-bg" "$BIN_DIR/gador-bg"
 
 echo "[4/5] Installing desktop entry and icon ..."
 if [ -f "$REPO_ROOT/assets/icon.svg" ]; then
@@ -42,7 +43,7 @@ StartupWMClass=gador
 Terminal=false
 Categories=Network;WebBrowser;Development;
 StartupNotify=true
-Actions=Daemon;Console;
+Actions=Daemon;Console;BackgroundControl;
 
 [Desktop Action Daemon]
 Name=Start Gador Windowless Daemon
@@ -51,6 +52,25 @@ Exec=$BIN_DIR/gador
 [Desktop Action Console]
 Name=Open Gador Control Console
 Exec=$BIN_DIR/gador-ui
+
+[Desktop Action BackgroundControl]
+Name=Gador Background Control
+Name[zh_CN]=Gador 后台管理
+Exec=$BIN_DIR/gador-bg
+EOF
+cat > "$APP_DIR/gador-bg.desktop" <<EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Gador Background Control
+Name[zh_CN]=Gador 后台管理
+Comment=Inspect and stop Gador background/desktop processes
+Comment[zh_CN]=查看并停止 Gador 后台与桌面进程
+Exec=$BIN_DIR/gador-bg
+Icon=gador
+Terminal=false
+Categories=Utility;Network;
+StartupWMClass=gador-bg
 EOF
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
@@ -218,7 +238,7 @@ if (fs.existsSync(localStatePath)) {
 
 echo "[OK] gador installed cleanly on this machine!"
 echo "  - Install dir:   $INSTALL_HOME"
-echo "  - Commands:      gador | gador-ui | gador-mcp | gador-ctl | gador-mod"
+echo "  - Commands:      gador | gador-ui | gador-mcp | gador-ctl | gador-mod | gador-bg"
 echo "  - Desktop entry: $APP_DIR/gador.desktop"
 echo "  - Custom modules & settings (unlocked only after verified modules are added):"
 echo "      gador-mod list"

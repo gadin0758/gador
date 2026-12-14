@@ -77,6 +77,16 @@ gador --desktop --ozone-platform=x11      # 强制回退 XWayland/X11（自动�
 gador --desktop --disable-wayland-ime     # 保持 Wayland 但禁用 text-input-v3
 ```
 
+**守护模式的显示策略（`GADOR_DAEMON_DISPLAY`）**：`gador` 无参数启动的守护进程默认以「可显示」的无窗口态运行（依旧不弹任何窗口，为之后按需弹出真实窗口做准备）；Wayland 下会同时带上 `--enable-wayland-ime --wayland-text-input-version=3`，检测不到显示器时自动回退 headless 并在 stderr 打一行告警。
+
+| 取值 | 效果 |
+|---|---|
+| `auto`（默认） | `WAYLAND_DISPLAY` 已设 → Wayland；否则 `$XDG_RUNTIME_DIR` 里恰好存在一个 `wayland-*` socket（socket 文件，忽略 `.lock`）→ 导出该 `WAYLAND_DISPLAY` 并用 Wayland；否则 `DISPLAY` 已设 → X11；否则回退 headless |
+| `headless` | 固定 `--ozone-platform=headless`（旧行为） |
+| `wayland` / `x11` | 强制对应平台 |
+
+命令行里显式给出的 `--ozone-platform`（`--ozone-platform=x` 或 `--ozone-platform x`）永远优先；桌面形态（`--desktop`、`--raw-desktop`）不受影响。
+
 ### 3.2 原生界面与菜单功能
 
 - **标签栏双布局**：支持在 **竖向侧边栏** 与 **顶部横向标签栏** 之间随时切换（通过工具栏切换按钮、标签右键菜单「切换至顶部横向标签栏 / 竖向侧边栏」、或 `Gador 设置 → 外观与光场`）。
@@ -95,6 +105,7 @@ gador --desktop --disable-wayland-ime     # 保持 Wayland 但禁用 text-input-
 - **不加载**：profile 里安装的第三方扩展（翻译、用户脚本等），以及带后台页的 Chromium 组件扩展（Glic、Contextual Tasks、NTP 组件等）。
 - 登录态、Cookie、书签等 profile 数据不受影响；桌面模式（`gador --desktop`）行为不变。
 - 需要完整扩展环境时，用 `GADOR_DAEMON_FULL_EXTENSIONS=1 gador` 启动守护模式。
+- 显示策略 `GADOR_DAEMON_DISPLAY`（见 3.1）只决定守护进程跑在哪个 Ozone 平台，不影响本节的扩展策略。
 - VPN 行为不变：只有 `~/.config/gador/vpn/profiles.json` 里带 `autoApply` 的档案才会自动应用。
 
 ### 3.4 无窗口守护模式的内存档位
@@ -107,7 +118,15 @@ gador --desktop --disable-wayland-ime     # 保持 Wayland 但禁用 text-input-
 | `aggressive` | 另加 `--enable-low-end-device-mode` 与 `--in-process-gpu`：更省内存，但重页面可能因 V8 堆上限 256 MB 加载失败，GPU 不再独立沙箱 |
 | `off` | 不加任何内存开关（保留崩溃转储等） |
 
-桌面模式不受影响。
+桌面模式不受影响；显示策略 `GADOR_DAEMON_DISPLAY`（见 3.1）与内存档位互不影响。
+
+### 3.5 无窗口守护模式的隐私与表单精简
+
+无窗口守护模式默认关闭密码保存/自动登录/泄露检测、地址与银行卡自动填充、Autofill 服务端通信及 Chromium 内置 Actor 自动登录/填表，并自动补齐 `--no-first-run` 与 `--no-default-browser-check`：
+
+- **纯内存覆盖，不写磁盘**：密码管理与自动填充相关偏好通过 Chromium 命令行 PrefStore 仅在 `--agent-daemon` 进程内存中生效，绝不修改 `~/.config/gador/Default/Preferences`，与桌面模式共享 profile 时互不污染，也不影响 Google 账号登录。
+- **特征开关自动合并**：守护路径会自动把 IPv6 策略、隐私精简与调用方传入的 `--enable-features` / `--disable-features` 合并去重为各唯一一条开关。
+- **回退开关**：需要恢复启动器旧特征开关行为时，设置环境变量 `GADOR_DAEMON_PRIVACY=off`（默认 `on`）。该开关仅停用启动器注入的隐私 `--enable-features` / `--disable-features` 与 `--no-first-run` / `--no-default-browser-check`，`--agent-daemon` 进程内通过纯内存 PrefStore 禁用的 5 项密码/自动填充偏好仍保持生效（不写盘）。桌面模式（`--desktop`、`--raw-desktop`）不受影响。
 
 ---
 

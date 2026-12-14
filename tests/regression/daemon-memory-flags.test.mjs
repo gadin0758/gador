@@ -99,7 +99,8 @@ function assertNoMemoryFlags(argv) {
 test("daemon memory flags: default profile is trim for the windowless daemon", () => {
   const stub = createStubDist();
   try {
-    const raw = runLauncher(stub.launcher, [], {});
+    // 无参守护现在按 GADOR_DAEMON_DISPLAY 选平台（默认 auto），这里显式钉住 headless 以继续验证内存档位
+    const raw = runLauncher(stub.launcher, [], { GADOR_DAEMON_DISPLAY: "headless" });
     assert.ok(raw.argv.includes("--agent-daemon"));
     assertTrim(raw.argv);
   } finally {
@@ -123,7 +124,10 @@ test("daemon memory flags: default profile is trim for MCP-style headless args",
 test("daemon memory flags: GADOR_DAEMON_MEMORY=off adds nothing", () => {
   const stub = createStubDist();
   try {
-    const raw = runLauncher(stub.launcher, [], { GADOR_DAEMON_MEMORY: "off" });
+    const raw = runLauncher(stub.launcher, [], {
+      GADOR_DAEMON_DISPLAY: "headless",
+      GADOR_DAEMON_MEMORY: "off",
+    });
     assert.ok(raw.argv.includes("--agent-daemon"));
     assertNoMemoryFlags(raw.argv);
 
@@ -137,7 +141,10 @@ test("daemon memory flags: GADOR_DAEMON_MEMORY=off adds nothing", () => {
 test("daemon memory flags: GADOR_DAEMON_MEMORY=aggressive adds low-end mode and in-process GPU", () => {
   const stub = createStubDist();
   try {
-    const raw = runLauncher(stub.launcher, [], { GADOR_DAEMON_MEMORY: "aggressive" });
+    const raw = runLauncher(stub.launcher, [], {
+      GADOR_DAEMON_DISPLAY: "headless",
+      GADOR_DAEMON_MEMORY: "aggressive",
+    });
     for (const f of [...TRIM, ...AGGRESSIVE_ONLY]) {
       assert.ok(raw.argv.includes(f), `expected ${f} in: ${raw.argv.join(" ")}`);
     }
@@ -154,7 +161,10 @@ test("daemon memory flags: GADOR_DAEMON_MEMORY=aggressive adds low-end mode and 
 test("daemon memory flags: unknown GADOR_DAEMON_MEMORY falls back to trim", () => {
   const stub = createStubDist();
   try {
-    const raw = runLauncher(stub.launcher, [], { GADOR_DAEMON_MEMORY: "bogus" });
+    const raw = runLauncher(stub.launcher, [], {
+      GADOR_DAEMON_DISPLAY: "headless",
+      GADOR_DAEMON_MEMORY: "bogus",
+    });
     assertTrim(raw.argv);
   } finally {
     stub.cleanup();
@@ -166,9 +176,11 @@ test("daemon memory flags: desktop modes are unaffected", () => {
   try {
     const rawDesktop = runLauncher(stub.launcher, ["--raw-desktop"], { WAYLAND_DISPLAY: "wayland-1" });
     assertNoMemoryFlags(rawDesktop.argv);
+    assert.ok(!rawDesktop.argv.some((a) => a.includes("AutofillDisableFilling") || a.includes("ActorLogin")));
 
     const wayland = runLauncher(stub.launcher, ["--ozone-platform=wayland"], { WAYLAND_DISPLAY: "wayland-1" });
     assertNoMemoryFlags(wayland.argv);
+    assert.ok(!wayland.argv.some((a) => a.includes("AutofillDisableFilling") || a.includes("ActorLogin")));
   } finally {
     stub.cleanup();
   }
