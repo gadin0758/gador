@@ -18,6 +18,9 @@ class WebContents;
 }  // namespace content
 
 namespace views {
+class BoxLayoutView;
+class Label;
+class MdTextButton;
 class WebView;
 class Widget;
 class WidgetDelegate;
@@ -51,6 +54,13 @@ class AgentViewWindow : public views::WidgetObserver,
 
   void ActivateAndFocus();
 
+  // 展示顶部人工登录提示栏与「我已登录，交回 AI」手动兜底按钮。
+  void SetLoginBanner(const std::string& domain,
+                      base::RepeatingClosure on_complete_login);
+
+  // 隐藏顶部登录提示栏并清空回调。
+  void ClearLoginBanner();
+
   // views::WidgetObserver:
   void OnWidgetClosing(views::Widget* widget) override;
 
@@ -61,13 +71,19 @@ class AgentViewWindow : public views::WidgetObserver,
  private:
   AgentViewWindow();
   void UpdateTitle();
+  void OnCompleteLoginButtonPressed();
 
   // 必须声明在 widget_ 之前，确保 WidgetDelegate 的生命周期长于 Widget。
   std::unique_ptr<views::WidgetDelegate> delegate_;
   std::unique_ptr<views::Widget> widget_;
+  raw_ptr<views::BoxLayoutView> root_view_ = nullptr;
+  raw_ptr<views::BoxLayoutView> login_banner_ = nullptr;
+  raw_ptr<views::Label> login_label_ = nullptr;
+  raw_ptr<views::MdTextButton> complete_login_button_ = nullptr;
   raw_ptr<views::WebView> web_view_ = nullptr;
   std::string page_id_;
   UserClosedCallback on_user_closed_;
+  base::RepeatingClosure on_complete_login_;
   bool detached_ = false;
   base::WeakPtrFactory<AgentViewWindow> weak_factory_{this};
 };

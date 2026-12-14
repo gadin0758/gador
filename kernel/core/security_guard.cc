@@ -285,6 +285,241 @@ bool IsSensitivePaymentOrCredentialUrl(std::string_view raw_url) {
                            });
 }
 
+bool ContainsAccountSensitivePath(std::string_view hay) {
+  return ContainsAny(hay, {
+                              "/logout",
+                              "/signout",
+                              "/sign-out",
+                              "/log-out",
+                              "/settings/security",
+                              "/settings/emails",
+                              "/settings/tokens",
+                              "/settings/keys",
+                              "/settings/sessions",
+                              "/delete-account",
+                              "/delete_account",
+                              "/close-account",
+                              "/deactivate-account",
+                              "/danger-zone",
+                              "/danger_zone",
+                              "/orders/confirm",
+                              "/order/confirm",
+                              "/place-order",
+                          });
+}
+
+bool IsAccountSensitiveUrl(std::string_view raw_url) {
+  std::string url = ToLowerTrimmed(raw_url);
+  if (url.empty() || url == "about:blank" || StartsWith(url, "data:")) {
+    return false;
+  }
+  size_t qpos = url.find_first_of("?#");
+  std::string_view base = (qpos == std::string_view::npos)
+                              ? std::string_view(url)
+                              : std::string_view(url).substr(0, qpos);
+  size_t scheme_end = base.find("://");
+  std::string_view path;
+  if (scheme_end != std::string_view::npos) {
+    size_t path_start = base.find('/', scheme_end + 3);
+    if (path_start == std::string_view::npos) {
+      return false;
+    }
+    path = base.substr(path_start);
+  } else if (!base.empty() && base[0] == '/') {
+    path = base;
+  } else {
+    return false;
+  }
+
+  return ContainsAccountSensitivePath(path);
+}
+
+SecurityDecision CheckAccountSensitiveInteraction(
+    std::string_view element_text,
+    std::string_view aria_label,
+    std::string_view form_action,
+    std::string_view href) {
+  auto normalize_label = [](std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    bool prev_space = true;
+    for (unsigned char c : raw) {
+      if (std::isspace(c)) {
+        if (!prev_space) {
+          out.push_back(' ');
+          prev_space = true;
+        }
+      } else {
+        out.push_back(static_cast<char>(std::tolower(c)));
+        prev_space = false;
+      }
+    }
+    while (!out.empty() && out.back() == ' ') {
+      out.pop_back();
+    }
+    return out;
+  };
+
+  const std::string text_norm = normalize_label(element_text);
+  const std::string aria_norm = normalize_label(aria_label);
+  const std::string combined =
+      text_norm.empty()
+          ? aria_norm
+          : (aria_norm.empty() ? text_norm : (text_norm + " " + aria_norm));
+
+  static constexpr std::array<std::string_view, 34> kSensitiveLabels = {
+      "退出登录",
+      "退出账号",
+      "注销",
+      "删除账号",
+      "删除账户",
+      "删除仓库",
+      "永久删除",
+      "改绑",
+      "解绑",
+      "清空",
+      "提交订单",
+      "确认下单",
+      "立即支付",
+      "确认支付",
+      "确认付款",
+      "sign out",
+      "log out",
+      "logout",
+      "signout",
+      "delete account",
+      "delete repository",
+      "delete repo",
+      "delete this repository",
+      "close account",
+      "deactivate account",
+      "unbind",
+      "unlink",
+      "clear all",
+      "wipe",
+      "place order",
+      "submit order",
+      "confirm order",
+      "pay now",
+      "destroy",
+  };
+
+  auto is_ascii_word_char = [](unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+  };
+  auto is_pure_ascii = [](std::string_view s) {
+    for (unsigned char c : s) {
+      if (c >= 0x80) {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto matches_keyword = [&](const std::string& hay, std::string_view kw) {
+    if (hay.empty() || kw.empty()) {
+      return false;
+    }
+    const bool ascii_kw = is_pure_ascii(kw);
+    size_t pos = 0;
+    while ((pos = hay.find(kw, pos)) != std::string::npos) {
+      if (!ascii_kw) {
+        return true;
+      }
+      const bool left_ok =
+          (pos == 0 || !is_ascii_word_char(static_cast<unsigned char>(hay[pos - 1])));
+      const size_t after = pos + kw.size();
+      const bool right_ok =
+          (after == hay.size() ||
+           !is_ascii_word_char(static_cast<unsigned char>(hay[after])));
+      if (left_ok && right_ok) {
+        return true;
+      }
+      pos += 1;
+    }
+    return false;
+  };
+
+  for (std::string_view kw : kSensitiveLabels) {
+    if (matches_keyword(combined, kw)) {
+      return {
+          SecurityVerdict::kRequireHumanTakeover,
+          "account_sensitive_interaction_requires_human",
+          "Account-sensitive interactive action detected ('" +
+              std::string(kw) +
+              "'); space locked into USER_ACTIVE for human confirmation",
+      };
+    }
+  }
+
+  auto check_target_url = [&](std::string_view target,
+                              std::string_view label) -> SecurityDecision {
+    if (target.empty()) {
+      return {};
+    }
+    if (IsAccountSensitiveUrl(target) ||
+        IsSensitivePaymentOrCredentialUrl(target) ||
+        IsAccountSensitiveNetworkRequest("POST", target)) {
+      return {
+          SecurityVerdict::kRequireHumanTakeover,
+          "account_sensitive_form_or_link_requires_human",
+          "Account-sensitive " + std::string(label) +
+              " target detected; space locked into USER_ACTIVE for human "
+              "confirmation",
+      };
+    }
+    return {};
+  };
+
+  if (auto d = check_target_url(form_action, "form.action"); !d.Allowed()) {
+    return d;
+  }
+  if (auto d = check_target_url(href, "href"); !d.Allowed()) {
+    return d;
+  }
+  return {};
+}
+
+SecurityDecision CheckWritePolicyForCdp(WritePolicy write_policy,
+                                        std::string_view cdp_method,
+                                        std::string_view /*cdp_params_json*/) {
+  if (write_policy == WritePolicy::kFull) {
+    return {};
+  }
+
+  const bool is_write_or_exec_cdp =
+      StartsWith(cdp_method, "Input.") ||
+      StartsWith(cdp_method, "DOM.set") ||
+      cdp_method == "DOM.focus" ||
+      cdp_method == "DOM.removeNode" ||
+      cdp_method == "DOM.removeAttribute" ||
+      cdp_method == "Runtime.evaluate" ||
+      cdp_method == "Runtime.callFunctionOn" ||
+      cdp_method == "Runtime.compileScript" ||
+      cdp_method == "Runtime.runScript";
+
+  if (!is_write_or_exec_cdp) {
+    return {};
+  }
+
+  if (write_policy == WritePolicy::kReadOnly) {
+    return {
+        SecurityVerdict::kDenyWritePolicy,
+        "write_policy_read_only_cdp_denied",
+        "Space writePolicy is read_only; Input.*, DOM.set*, and external "
+        "Runtime.evaluate are blocked (use built-in page.snapshot for "
+        "read-only inspection)",
+    };
+  }
+
+  // write_policy == WritePolicy::kConfirm
+  return {
+      SecurityVerdict::kRequireHumanTakeover,
+      "write_policy_confirm_requires_human",
+      "Space writePolicy is confirm; mutating CDP command requires host "
+      "confirmation (space switched to USER_ACTIVE)",
+  };
+}
+
 SecurityDecision CheckCdpPolicy(std::string_view cdp_method,
                                 std::string_view cdp_params_json,
                                 std::string_view current_page_url,
@@ -332,13 +567,55 @@ SecurityDecision CheckCdpPolicy(std::string_view cdp_method,
     };
   }
 
-  // 2. Enforce URL policy on Page.navigate targets.
-  if (cdp_method == "Page.navigate") {
-    std::string target_url = ExtractJsonStringField(cdp_params_json, "url");
+  // 2. Enforce URL policy & account-sensitive direct navigation guard on
+  //    Page.navigate and JS navigation sinks (location.* / window.open).
+  {
+    std::string target_url =
+        (cdp_method == "Page.navigate")
+            ? ExtractJsonStringField(cdp_params_json, "url")
+            : ExtractNavigationTargetFromCdp(cdp_method, cdp_params_json);
     if (!target_url.empty()) {
       auto url_decision = CheckAgentUrlPolicy(target_url);
       if (!url_decision.Allowed()) {
         return url_decision;
+      }
+      if (IsAccountSensitiveUrl(target_url)) {
+        return {
+            SecurityVerdict::kRequireHumanTakeover,
+            "account_sensitive_url_requires_human",
+            "Account-sensitive target URL detected; space locked into "
+            "USER_ACTIVE for mandatory human operation",
+        };
+      }
+    } else if (cdp_method == "Runtime.evaluate" ||
+               cdp_method == "Runtime.callFunctionOn") {
+      // 拦截相对路径 JS 导航到账号高危路由（例如 location.href = '/logout'）。
+      std::string expr = ExtractJsonStringField(cdp_params_json, "expression");
+      if (expr.empty()) {
+        expr = ExtractJsonStringField(cdp_params_json, "functionDeclaration");
+      }
+      if (!expr.empty()) {
+        std::string decoded = DecodeJsonEscapes(expr);
+        std::string compact = NormalizePayloadForSensitiveCheck(decoded);
+        const bool has_nav_sink =
+            compact.find("location.href") != std::string::npos ||
+            compact.find("location.assign") != std::string::npos ||
+            compact.find("location.replace") != std::string::npos ||
+            compact.find("window.location") != std::string::npos ||
+            compact.find("document.location") != std::string::npos ||
+            compact.find("top.location") != std::string::npos ||
+            compact.find("location=") != std::string::npos ||
+            compact.find("window.open") != std::string::npos;
+        if (has_nav_sink &&
+            (IsAccountSensitiveUrl(decoded) ||
+             ContainsAccountSensitivePath(compact))) {
+          return {
+              SecurityVerdict::kRequireHumanTakeover,
+              "account_sensitive_url_requires_human",
+              "Account-sensitive JS navigation detected; space locked into "
+              "USER_ACTIVE for mandatory human operation",
+          };
+        }
       }
     }
   }
@@ -354,14 +631,17 @@ SecurityDecision CheckCdpPolicy(std::string_view cdp_method,
     };
   }
 
-  // 4. Sensitive payment/checkout/password page guard for mutating commands.
+  // 4. Sensitive payment/checkout/password/account page guard for mutating commands.
   if (IsMutatingCdpMethod(cdp_method) &&
-      IsSensitivePaymentOrCredentialUrl(current_page_url)) {
+      (IsSensitivePaymentOrCredentialUrl(current_page_url) ||
+       IsAccountSensitiveUrl(current_page_url))) {
     return {
         SecurityVerdict::kRequireHumanTakeover,
-        "payment_or_credential_page_requires_human",
-        "Payment or password page detected; space locked into USER_ACTIVE for "
-        "mandatory human operation",
+        IsAccountSensitiveUrl(current_page_url)
+            ? "account_sensitive_url_requires_human"
+            : "payment_or_credential_page_requires_human",
+        "Payment, password, or account-sensitive page detected; space locked "
+        "into USER_ACTIVE for mandatory human operation",
     };
   }
 
@@ -507,10 +787,123 @@ std::string ExtractRegistrableDomain(std::string_view raw_host) {
   return last2;
 }
 
+std::string NormalizeAllowedDomain(std::string_view raw) {
+  size_t start = 0;
+  while (start < raw.size() &&
+         std::isspace(static_cast<unsigned char>(raw[start]))) {
+    ++start;
+  }
+  size_t end = raw.size();
+  while (end > start &&
+         std::isspace(static_cast<unsigned char>(raw[end - 1]))) {
+    --end;
+  }
+  if (start >= end) {
+    return "";
+  }
+  const std::string_view trimmed = raw.substr(start, end - start);
+
+  // Control characters and embedded whitespace can never appear in a legal
+  // host; reject instead of silently stripping them (which could otherwise
+  // turn "evil.com example.com" into a different domain than the host typed).
+  for (unsigned char c : trimmed) {
+    if (c < 0x20 || c == 0x7F ||
+        std::isspace(static_cast<unsigned char>(c))) {
+      return "";
+    }
+  }
+
+  std::string value;
+  value.reserve(trimmed.size());
+  for (unsigned char c : trimmed) {
+    value.push_back(static_cast<char>(std::tolower(c)));
+  }
+  // Drop a leading wildcard label ("*.example.com" == "example.com").
+  if (value.rfind("*.", 0) == 0) {
+    value.erase(0, 2);
+  }
+  if (value.empty()) {
+    return "";
+  }
+
+  std::string url;
+  const size_t scheme_pos = value.find("://");
+  if (scheme_pos != std::string::npos) {
+    const std::string_view scheme(value.data(), scheme_pos);
+    if (scheme != "http" && scheme != "https" && scheme != "ws" &&
+        scheme != "wss") {
+      return "";
+    }
+    url = value;
+  } else if (value.rfind("//", 0) == 0) {
+    url = "https:" + value;
+  } else {
+    // Bare host (optionally with :port or an IPv6 literal). Reject anything
+    // that looks like a non-web scheme (e.g. "javascript:alert(1)").
+    const size_t authority_end = value.find_first_of("/?#");
+    const std::string_view authority =
+        (authority_end == std::string::npos)
+            ? std::string_view(value)
+            : std::string_view(value).substr(0, authority_end);
+    if (authority.empty() || authority.find('@') != std::string_view::npos) {
+      return "";
+    }
+    if (authority.front() != '[') {
+      const size_t colon = authority.find(':');
+      if (colon != std::string_view::npos) {
+        const std::string_view port = authority.substr(colon + 1);
+        if (port.empty()) {
+          return "";
+        }
+        for (char c : port) {
+          if (!std::isdigit(static_cast<unsigned char>(c))) {
+            return "";
+          }
+        }
+      }
+    }
+    url = "https://" + value;
+  }
+
+  const std::string host = ExtractUrlHost(url);
+  if (host.empty()) {
+    return "";
+  }
+  const std::string domain = ExtractRegistrableDomain(host);
+  if (domain.empty()) {
+    return "";
+  }
+  for (char c : domain) {
+    const bool allowed_char =
+        (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' ||
+        c == '-' || c == '_' || c == '[' || c == ']' || c == ':';
+    if (!allowed_char) {
+      return "";
+    }
+  }
+  return domain;
+}
+
+bool MatchesAllowedDomainList(const std::vector<std::string>& allowed_domains,
+                              const std::string& target_host,
+                              const std::string& target_domain) {
+  for (const auto& allowed : allowed_domains) {
+    if (allowed.empty()) {
+      continue;
+    }
+    const std::string norm = ExtractRegistrableDomain(allowed);
+    if (!norm.empty() && (norm == target_domain || target_host == allowed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool IsSameSiteOrSubdomain(
     std::string_view current_url,
     std::string_view target_url,
-    const std::vector<std::string>& extra_allowed_domains) {
+    const std::vector<std::string>& page_allowed_domains,
+    const std::vector<std::string>& global_allowed_domains) {
   const std::string cur_host = ExtractUrlHost(current_url);
   const std::string tgt_host = ExtractUrlHost(target_url);
   if (cur_host.empty() || tgt_host.empty()) {
@@ -521,13 +914,17 @@ bool IsSameSiteOrSubdomain(
   if (cur_dom.empty() || tgt_dom.empty() || cur_dom == tgt_dom) {
     return true;
   }
-  for (const auto& allowed : extra_allowed_domains) {
-    std::string norm = ExtractRegistrableDomain(allowed);
-    if (!norm.empty() && (norm == tgt_dom || tgt_host == allowed)) {
-      return true;
-    }
-  }
-  return false;
+  return MatchesAllowedDomainList(page_allowed_domains, tgt_host, tgt_dom) ||
+         MatchesAllowedDomainList(global_allowed_domains, tgt_host, tgt_dom);
+}
+
+bool IsSameSiteOrSubdomain(
+    std::string_view current_url,
+    std::string_view target_url,
+    const std::vector<std::string>& extra_allowed_domains) {
+  static const std::vector<std::string> kNoGlobalDomains;
+  return IsSameSiteOrSubdomain(current_url, target_url, extra_allowed_domains,
+                               kNoGlobalDomains);
 }
 
 std::string ExtractNavigationTargetFromCdp(std::string_view cdp_method,

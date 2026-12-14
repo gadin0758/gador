@@ -4,6 +4,10 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import {
+  isPromoteLockHeld,
+  resolveDefaultDataDir,
+} from "../protocol/daemon-promote.mjs";
 import { GadorMcpServer } from "./server.mjs";
 
 function resolveSocketPath() {
@@ -86,6 +90,16 @@ async function ensureKernelSocketReady(socketPath) {
       if (p.reachable) return;
     }
 
+    const gadorDataDir = resolveDefaultDataDir(process.env);
+    // If a daemon promotion is actively in progress for this profile, wait for
+    // its lock to clear instead of racing to spawn a duplicate headless daemon.
+    const lockWaitDeadline = Date.now() + 20000;
+    while (isPromoteLockHeld(gadorDataDir) && Date.now() < lockWaitDeadline) {
+      await new Promise((r) => setTimeout(r, 200));
+      const p = await probeUdsReachable(socketPath, 250);
+      if (p.reachable) return;
+    }
+
     // Confirmed unreachable: clean stale socket file if ECONNREFUSED, then launch daemon.
     const staleProbe = await probeUdsReachable(socketPath, 250);
     if (staleProbe.reachable) return;
@@ -96,10 +110,6 @@ async function ensureKernelSocketReady(socketPath) {
     }
 
     const bin = findGadorLauncher();
-    const gadorDataDir = path.join(
-      process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"),
-      "gador"
-    );
     const child = spawn(
       bin,
       [

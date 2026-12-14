@@ -86,6 +86,11 @@ class GadorToolbarControls : public views::View,
 
   std::vector<std::string> menu_agent_ids_;
   std::string menu_pending_nav_req_id_;
+  std::string menu_pending_nav_page_id_;
+  std::string menu_active_space_id_;
+  std::string menu_active_page_id_;
+  std::string menu_active_egress_policy_;
+  std::string menu_active_write_policy_;
   std::unique_ptr<ui::SimpleMenuModel> alloc_menu_model_;
   std::unique_ptr<views::MenuRunner> alloc_menu_runner_;
 

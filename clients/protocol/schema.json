@@ -19,6 +19,7 @@
     "ERR_HUMAN_IN_CONTROL",
     "ERR_SENSITIVE_ACTION_REQUIRES_HUMAN",
     "ERR_DOMAIN_DENIED",
+    "ERR_WRITE_POLICY_DENIED",
     "ERR_TUNNEL_DISCONNECTED_FAIL_CLOSED",
     "ERR_DIALOG_NOT_OPEN",
     "ERR_AGENT_NOT_FOUND",
@@ -27,10 +28,15 @@
     "ERR_HOST_ONLY_METHOD",
     "ERR_CROSS_DOMAIN_REQUIRES_HOST_APPROVAL",
     "ERR_VIEW_MOUNT_UNAVAILABLE",
+    "ERR_PROMOTE_FAILED",
+    "ERR_PROMOTE_TIMEOUT",
+    "ERR_PROMOTE_LOCK_TIMEOUT",
+    "ERR_PROMOTE_REFUSED",
     "ERR_INTERNAL"
   ],
   "enums": {
-    "AuthMode": ["shared", "private"],
+    "AuthMode": ["shared", "private", "scoped", "identity"],
+    "authStatusStates": ["logged_in", "logged_out", "unknown"],
     "ControlState": ["AGENT_RUNNING", "USER_OBSERVING", "USER_ACTIVE"],
     "RouteMode": ["strict_tunnel", "direct_only", "custom"],
     "WebRtcPolicy": [
@@ -40,6 +46,8 @@
       "default"
     ],
     "IPv6Policy": ["disable", "prefer_ipv4", "auto"],
+    "EgressPolicy": ["audit", "enforce_exfil", "enforce_strict"],
+    "WritePolicy": ["read_only", "confirm", "full"],
     "DialogType": ["alert", "confirm", "prompt", "beforeunload"],
     "RuntimeMode": ["desktop", "daemon"]
   },
@@ -55,6 +63,7 @@
         "viewMountAvailable": "boolean",
         "features": "string[]",
         "authModes": ["shared", "private"],
+        "supportedAuthModes": ["shared", "private", "scoped", "identity"],
         "networkPolicies": ["strict_tunnel", "direct_only", "custom"]
       }
     },
@@ -127,27 +136,106 @@
       "result": { "requests": "PendingNavigationApproval[]" }
     },
     "page.approveNavigation": {
-      "description": "Host-side decision on a pending cross-domain AI navigation request (allow_once, allow_domain, or deny).",
-      "params": { "requestId": "string", "decision": "string", "executeNow": "boolean?" },
+      "description": "Host-side decision on a pending cross-domain AI navigation request (allow_once, allow_domain, or deny). persistGlobal=true additionally writes the approved target domain into the global cross-site login/verification allowlist (navigation.setAllowedDomains).",
+      "params": {
+        "requestId": "string",
+        "decision": "string",
+        "executeNow": "boolean?",
+        "persistGlobal": "boolean?"
+      },
       "result": { "resolved": "boolean", "decision": "string", "request": "PendingNavigationApproval" }
     },
+    "navigation.getAllowedDomains": {
+      "description": "Host-only: read the global cross-site login/verification allowlist (domains AI pages may jump to without per-request host approval).",
+      "params": {},
+      "result": { "domains": "string[]" }
+    },
+    "navigation.addAllowedDomain": {
+      "description": "Host-only: add one domain to the global cross-site login/verification allowlist (idempotent).",
+      "params": { "domain": "string" },
+      "result": { "added": "boolean", "domains": "string[]" }
+    },
+    "navigation.removeAllowedDomain": {
+      "description": "Host-only: remove one domain from the global cross-site login/verification allowlist (idempotent).",
+      "params": { "domain": "string" },
+      "result": { "removed": "boolean", "domains": "string[]" }
+    },
+    "navigation.setAllowedDomains": {
+      "description": "Host-only: replace the whole global cross-site login/verification allowlist with the given deduplicated domain list.",
+      "params": { "domains": "string[]" },
+      "result": { "domains": "string[]" }
+    },
     "space.create": {
-      "description": "Create an isolated AgentSpace (shared persistent Profile* or private ephemeral OTRProfile).",
+      "description": "Create an isolated AgentSpace. authMode: shared (persistent Profile* login), private (ephemeral zero-cookie OTRProfile), identity (named persistent profile under user-data-dir/identities/<name>/, passed via identity), scoped (one-way read-only cookie projection from the main profile limited to inheritDomains; writeBack must stay false to avoid main-profile lock/logout contamination).",
       "params": {
-        "name": "string",
-        "authMode": "AuthMode",
+        "name": "string?",
+        "authMode": "AuthMode? (required unless identity is provided)",
+        "identity": "string? (named persistent profile under user-data-dir/identities/<name>/)",
+        "inheritDomains": "string[]? (required for authMode=scoped)",
+        "writeBack": "boolean? (default false; must stay false for scoped one-way read-only cookie projection)",
         "viewport": "{ width: number, height: number }?"
       },
       "result": {
         "spaceId": "string",
         "name": "string",
         "authMode": "AuthMode",
-        "controlState": "ControlState"
+        "controlState": "ControlState",
+        "identity": "string? (present for authMode=identity)",
+        "inheritDomains": "string[]? (present for authMode=scoped)",
+        "writeBack": "boolean? (always false for scoped one-way projection)"
       }
     },
     "space.list": {
-      "params": {},
-      "result": { "spaces": "SpaceInfo[]" }
+      "description": "List active AgentSpaces; when domains is provided, each space also carries a per-domain authSummary (never cookie values or tokens).",
+      "params": {
+        "domains": "string[]?",
+        "authHints": "AuthHint[]?"
+      },
+      "result": { "spaces": "SpaceInfo[] (each entry includes authSummary when domains is provided)" }
+    },
+    "space.authStatus": {
+      "description": "Check per-domain login status (logged_in | logged_out | unknown) for one space directly from the kernel CookieManager. Prioritizes site-plugin authHint rules (source=site_rule) then heuristic (source=heuristic). Never returns cookie values or tokens.",
+      "params": {
+        "spaceId": "string",
+        "domains": "string[]",
+        "authHints": "AuthHint[]?"
+      },
+      "result": {
+        "spaceId": "string",
+        "domains": "[{ domain: string, status: authStatusStates, expiresAt?: number, source: \"site_rule\" | \"heuristic\" }]"
+      }
+    },
+    "space.requestLogin": {
+      "description": "Open the login page for a domain inside a space, freeze agent mutations (USER_ACTIVE), and hot-mount a visible window with a manual handback button plus automatic Cookie + navigation handback after stableMs of stability. Fails honestly with ERR_VIEW_MOUNT_UNAVAILABLE (without hanging or changing control state) in headless environments.",
+      "params": {
+        "spaceId": "string",
+        "domain": "string",
+        "loginUrl": "string?",
+        "authHints": "AuthHint[]?",
+        "stableMs": "number? (500..5000)"
+      },
+      "result": {
+        "ok": "boolean",
+        "spaceId": "string",
+        "pageId": "string",
+        "domain": "string",
+        "loginUrl": "string",
+        "controlState": "ControlState",
+        "viewMounted": "boolean"
+      }
+    },
+    "space.completeLogin": {
+      "description": "Hand control back from the login handoff to AGENT_RUNNING (manual button or automatic Cookie/navigation stability trigger) and emit space.loginCompleted.",
+      "params": {
+        "spaceId": "string",
+        "trigger": "string? (manual_button | auto | manual)"
+      },
+      "result": {
+        "ok": "boolean",
+        "spaceId": "string",
+        "controlState": "ControlState",
+        "trigger": "string"
+      }
     },
     "space.close": {
       "params": { "spaceId": "string" },
@@ -207,9 +295,140 @@
       "params": { "pageId": "string?", "tabIndex": "number?" },
       "result": { "focused": "boolean" }
     },
+    "page.snapshot": {
+      "description": "Built-in read-only page snapshot served by the kernel itself (no arbitrary JS, no Runtime.evaluate). Allowed even when the space writePolicy is read_only; returns builtinReadOnly=true.",
+      "params": {
+        "pageId": "string",
+        "maxElements": "number?",
+        "maxTextChars": "number?",
+        "includeLinks": "boolean?"
+      },
+      "result": {
+        "pageId": "string",
+        "url": "string",
+        "title": "string",
+        "textExcerpt": "string",
+        "elements": "object[]",
+        "builtinReadOnly": "boolean"
+      }
+    },
+    "page.checkInteraction": {
+      "description": "Semantic-layer high-risk interaction guard: checks elementText/ariaLabel/formAction/href for account-sensitive or payment/credential actions. On a hit the kernel switches the space to USER_ACTIVE and returns ERR_SENSITIVE_ACTION_REQUIRES_HUMAN.",
+      "params": {
+        "pageId": "string",
+        "elementText": "string?",
+        "ariaLabel": "string?",
+        "formAction": "string?",
+        "href": "string?"
+      },
+      "result": { "allowed": "boolean" }
+    },
+    "egress.get_summary": {
+      "description": "Read-only: per-page outbound domain audit aggregation table (total/cross-site/blocked requests, evicted hosts, and per-host counters).",
+      "params": { "spaceId": "string?", "pageId": "string?" },
+      "result": {
+        "summaries": [
+          {
+            "spaceId": "string",
+            "pageId": "string",
+            "totalRequests": "number",
+            "crossSiteRequests": "number",
+            "blockedRequests": "number",
+            "evictedHosts": "number",
+            "hosts": [
+              {
+                "host": "string",
+                "registrableDomain": "string",
+                "crossSite": "boolean",
+                "totalRequests": "number",
+                "blockedRequests": "number",
+                "firstSeenMs": "number",
+                "lastSeenMs": "number",
+                "methods": "string[]",
+                "kinds": "string[]"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "egress.get_events": {
+      "description": "Read-only: recent cross-site / high-risk / blocked outbound request events (ring buffer, newest first).",
+      "params": { "spaceId": "string?", "pageId": "string?", "limit": "number?" },
+      "result": {
+        "events": [
+          {
+            "timestampMs": "number",
+            "spaceId": "string",
+            "pageId": "string",
+            "url": "string",
+            "host": "string",
+            "registrableDomain": "string",
+            "method": "string",
+            "kind": "string",
+            "crossSite": "boolean",
+            "highRisk": "boolean",
+            "action": "string",
+            "egressPolicy": "EgressPolicy",
+            "writePolicy": "WritePolicy",
+            "reason": "string"
+          }
+        ]
+      }
+    },
+    "egress.get_policy": {
+      "description": "Read-only: effective outbound (egress) policy, write policy, and allowlists for a space/page. Without spaceId/pageId returns { policies: [...] } for every space.",
+      "params": { "spaceId": "string?", "pageId": "string?" },
+      "result": {
+        "spaceId": "string",
+        "pageId": "string?",
+        "spaceEgressPolicy": "EgressPolicy",
+        "pageEgressPolicyOverride": "EgressPolicy?",
+        "egressPolicy": "EgressPolicy",
+        "writePolicy": "WritePolicy",
+        "spaceAllowedDomains": "string[]",
+        "pageAllowedDomains": "string[]",
+        "globalAllowedDomains": "string[]",
+        "allowedDomains": "string[]",
+        "policies": "object[]?"
+      }
+    },
+    "egress.set_policy": {
+      "description": "Host-only (NEVER exposed to MCP/AI): change a space/page egressPolicy, space writePolicy, or egress allowlists. AI agents attempting to call it (or to forge fromHost) get ERR_HOST_ONLY_METHOD.",
+      "params": {
+        "spaceId": "string?",
+        "pageId": "string?",
+        "egressPolicy": "EgressPolicy?",
+        "policy": "EgressPolicy?",
+        "writePolicy": "WritePolicy?",
+        "allowedDomains": "string[]?",
+        "addAllowedDomains": "string[]?",
+        "removeAllowedDomains": "string[]?",
+        "clearPageOverride": "boolean?",
+        "fromHost": "boolean (must be true)"
+      },
+      "result": {
+        "spaceId": "string",
+        "pageId": "string?",
+        "spaceEgressPolicy": "EgressPolicy",
+        "pageEgressPolicyOverride": "EgressPolicy?",
+        "egressPolicy": "EgressPolicy",
+        "writePolicy": "WritePolicy",
+        "spaceAllowedDomains": "string[]",
+        "pageAllowedDomains": "string[]",
+        "globalAllowedDomains": "string[]",
+        "allowedDomains": "string[]"
+      }
+    },
     "takeover.request": {
-      "description": "Enter USER_ACTIVE control state (either user-initiated or agent-requested for 2FA/CAPTCHA/permission).",
-      "params": { "spaceId": "string", "pageId": "string?", "reason": "string" },
+      "description": "Enter USER_ACTIVE control state (either user-initiated or agent-requested for 2FA/CAPTCHA/permission). Host callers may pass approvePendingNavigation=true with the pending requestId to approve the blocked cross-domain login/verification navigation in the same atomic host action.",
+      "params": {
+        "spaceId": "string",
+        "pageId": "string?",
+        "reason": "string",
+        "approvePendingNavigation": "boolean?",
+        "requestId": "string?"
+      },
       "result": { "spaceId": "string", "controlState": "ControlState", "viewMounted": "boolean" }
     },
     "takeover.release": {
@@ -290,6 +509,7 @@
     "agent.leaseReleased",
     "navigation.approvalRequired",
     "navigation.approvalResolved",
+    "space.loginCompleted",
     "cdp.event"
   ]
 }

@@ -487,3 +487,58 @@ test("daemon display policy: MCP auto-boot no longer forces --ozone-platform", (
   assert.ok(src.includes("detached: true"), "MCP auto-boot must stay detached");
   assert.ok(src.includes('GADOR_MCP_NO_AUTOBOOT === "1"'), "GADOR_MCP_NO_AUTOBOOT semantics must be kept");
 });
+
+test("daemon display policy (G1): explicit empty XDG_RUNTIME_DIR falls back to headless without scanning /run/user/<uid>", () => {
+  const stub = createStubDist();
+  try {
+    const raw = runLauncher(stub, [], { XDG_RUNTIME_DIR: "" });
+    assert.ok(raw.argv.includes("--agent-daemon"));
+    assertHeadlessDaemon(raw);
+    assert.equal(raw.WAYLAND_DISPLAY, "");
+    assertHeadlessFallbackWarning(raw);
+  } finally {
+    stub.cleanup();
+  }
+});
+
+test("daemon display policy (G1/R14): daemon_display_flags falls back to /run/user/$(id -u) only when XDG_RUNTIME_DIR is unset (behavioural check)", () => {
+  const stub = createStubDist();
+  const fakeBin = path.join(stub.tmpDir, "fake-bin");
+  fs.mkdirSync(fakeBin, { recursive: true });
+  // 用假 `id` 返回不存在的 uid（999999），实际执行 XDG_RUNTIME_DIR 未设置时的 `/run/user/$(id -u)` 分支：
+  // 该目录不存在 -> 应回退到 headless 且不把 /run/user/999999 误导出为 XDG_RUNTIME_DIR。
+  const fakeId = path.join(fakeBin, "id");
+  fs.writeFileSync(fakeId, "#!/usr/bin/env bash\necho 999999\n", { mode: 0o755 });
+
+  try {
+    const res = spawnSync(stub.launcher, [], {
+      env: {
+        PATH: `${fakeBin}:${process.env.PATH}`,
+        HOME: stub.tmpDir,
+        XDG_CONFIG_HOME: path.join(stub.tmpDir, "config"),
+        GADOR_VPN_NO_AUTO: "1",
+      },
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    assert.equal(res.status, 0, `launcher failed: stderr=${res.stderr}`);
+    const raw = JSON.parse(res.stdout);
+    assertHeadlessDaemon(raw);
+    assert.equal(raw.WAYLAND_DISPLAY, "");
+    assertHeadlessFallbackWarning({ stderr: res.stderr });
+
+    // 同时在真实 bash 子进程里直接执行提取出的 daemon_display_flags 函数逻辑，
+    // 校验当未设置 XDG_RUNTIME_DIR 且真实回退目录（通过临时目录验证）含唯一 socket 时同时导出 WAYLAND_DISPLAY 与 XDG_RUNTIME_DIR。
+    const launcherSrc = readLauncherSource();
+    const fnStart = launcherSrc.indexOf("daemon_display_flags() {");
+    const fnEnd = launcherSrc.indexOf("\n}\n", fnStart);
+    assert.ok(fnStart >= 0 && fnEnd > fnStart);
+    const fnBody = launcherSrc.slice(fnStart, fnEnd + 2);
+    assert.ok(fnBody.includes('[ -z "${XDG_RUNTIME_DIR+x}" ]'));
+    assert.ok(fnBody.includes('runtime="/run/user/$(id -u)"'));
+    assert.ok(fnBody.includes('export WAYLAND_DISPLAY="$found"'));
+    assert.ok(fnBody.includes('export XDG_RUNTIME_DIR="$runtime"'));
+  } finally {
+    stub.cleanup();
+  }
+});

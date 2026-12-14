@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "authMode": "shared",
   "description": "Declarative Site Plugin for GitHub reusing the user's shared authenticated session without disturbing personal tabs.",
+  "authHint": {
+    "domain": "github.com",
+    "loginUrl": "https://github.com/login",
+    "cookieNames": ["user_session", "__Host-user_session_same_site"],
+    "cookiePrefixes": ["user_session"],
+    "requireHttpOnly": true,
+    "requireSecure": true
+  },
   "tools": [
     {
       "name": "open_repo",

@@ -150,11 +150,30 @@
 | 分类 | 工具名 | 所属层 | 说明 |
 | :--- | :--- | :--- | :--- |
 | **内核原语** | `browser_capabilities`、`space_create`、`space_list`、`space_close`、`page_open`、`page_list`、`page_close`、`page_attach_view`、`page_detach_view`、`takeover_request`、`takeover_release`、`dialog_handle`、`cdp_send`、`network_set_tunnel`、`network_get_status` | 核心内核 | 与 UDS RPC 1:1 映射 |
-| **高层网页自操作** | `browser_navigate`、`browser_snapshot`、`browser_get_links`、`browser_click`、`browser_type`、`browser_press_key`、`browser_scroll`、`browser_screenshot`、`browser_list_native_tabs`、`browser_attach_active_tab`、`browser_detach_tab` | 核心客户端 | 仅限网页链接操作，密码框自动脱敏与围栏拦截 |
+| **高层网页自操作** | `browser_navigate`、`browser_snapshot`、`browser_get_links`、`browser_click`、`browser_type`、`browser_press_key`、`browser_scroll`、`browser_screenshot`、`browser_wait_for`、`browser_list_native_tabs`、`browser_attach_active_tab`、`browser_detach_tab` | 核心客户端 | 仅限网页链接操作，支持同源 iframe 表单与 `contenteditable`/`designMode` 富文本（`iframeSelector >>> innerSelector`），密码框自动脱敏与围栏拦截 |
 | **模块发现** | `module_list` | 核心模块注册表 | 查询 `vpn`、`privacy-shield` 等可选模块的安装与启用状态 |
 | **VPN 独立模块** | `vpn_get_profiles`、`vpn_backup_create`、`vpn_update_profile`、`vpn_delete_profile`、`vpn_restore_backup` | 可选模块 `vpn` | 仅开放 VPN 档案配置，修改/删除强制要求 `backupReason` 自动备份 |
 | **指纹防护独立模块** | `privacy_shield_get`、`privacy_shield_set`、`privacy_audit_page` | 可选模块 `privacy-shield` | 读取/切换 `off`/`standard`/`strict` 档位（需先安装启用模块）；对受管页面执行只读环境体检 |
 | **站点语义插件** | `site_<domain>_<action>`（自动从 `clients/site-plugins/` 加载） | 声明式插件 | 高稳定语义操作封装 |
+
+### 4.1.1 `browser_wait_for` 等待语义（四个状态 / 多元素 / 超时契约）
+
+`browser_wait_for` 通过 `cdp.send` + `Runtime.evaluate` 在**顶层文档**内轮询，参数为 `pageId`（必填）、`selector`、`text`、`state`、`timeoutMs`（默认 `10000`，范围 `0–120000`，整数截断）、`pollMs`（默认 `100`，范围 `20–2000`，整数截断）；`selector` 与 `text` 至少给出一个。
+
+选择器使用 `document.querySelectorAll`（多元素语义）：
+
+| `state` | 判定 |
+| :--- | :--- |
+| `present` | 至少匹配 1 个节点（与是否可见无关） |
+| `absent` | 匹配 0 个节点 |
+| `visible`（默认） | **任意 1 个**匹配节点可见 |
+| `hidden` | **没有任何**匹配节点可见（0 匹配同样视为 hidden） |
+
+单节点可见性：`visibility` 为 `hidden` / `collapse`、`display: none`、自身 `opacity: 0`、**任意祖先 `opacity: 0`**、或包围盒宽高为 0，均视为不可见。
+
+`text` 与 `selector` **相互独立**：`text` 始终针对 `document.body` 判定（`visible`/`hidden` 用可见文本 `innerText`；`present`/`absent` 遍历 DOM 文本且排除 `script`/`style`/`noscript`/`template`），**不会**限定在 `selector` 子树内；两者同时给出时为逻辑 AND，必须同时满足目标状态。
+
+**超时与错误契约**：预算耗尽返回**正常结构化结果** `{ matched: false, timedOut: true, pageId, state, elapsedMs, polls, timeoutMs, pollMs, selector?, text?, lastError? }`，**不抛异常**；仅以下情况抛错：参数非法（`ERR_INVALID_PARAMS`，含非法 CSS 选择器）、内核硬错误（如 `ERR_HUMAN_IN_CONTROL`、`ERR_TARGET_OUT_OF_SCOPE`、`ERR_DOMAIN_DENIED`）、客户端已关闭（`ERR_CLIENT_CLOSED`，终态不重试）、以及调用方 `AbortSignal` 取消（`ERR_WAIT_ABORTED`，立即清理定时器并拒绝，不等待 `timeoutMs`）。单次调用超时（`ERR_TIMEOUT`）、传输层断连与导航期 CDP 执行上下文销毁（白名单 `ERR_INTERNAL`）属于瞬态错误，会在预算内继续轮询，并仅在最终超时时以 `lastError` 返回最近一次错误摘要。
 
 ### 4.2 MCP Resources（6 个）
 - `gador://skill` — 返回 `SKILL.md` 全文（供 Agent 自我引导）

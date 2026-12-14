@@ -20,8 +20,23 @@ description: Control the gador Chromium kernel over its 0600 Unix Domain Socket 
 | :--- | :--- | :--- |
 | 需要复用用户已登录账号（如 GitHub、企业后台、已登录 SaaS） | `"shared"` | 单进程实时共享持久化登录态与 Cookie；**绝不写入用户个人历史记录或标签栏** |
 | 私密页面、匿名调研、临时测试、独立出口需求 | `"private"` | 派生独立内存 `OTRProfile`，**零个人登录态**，关闭即彻底销毁 |
+| 需要一个可长期复用的独立登录档案（如专属工作号） | `"identity"` | 具名持久化档案，位于 `user-data-dir/identities/<name>/`，跨会话保留自身登录态且与主档案隔离；通过 `identity` 传入名称（此时 `authMode` 可省略） |
+| 只需要主档案在指定域名上的登录态，但必须与主档案物理隔离 | `"scoped"` | **单向只读 Cookie 投影**：仅把 `inheritDomains` 命中的主档案 Cookie 复制进空间独立 Cookie 库；`writeBack` 必须保持 `false`（`true` 会被内核拒绝，防止主档案锁冲突与登出污染） |
 
-常用空间接口：`space.create`、`space.list`、`space.close`。
+常用空间接口：`space.create`、`space.list`、`space.close`、`space.authStatus`、`space.requestLogin`、`space.completeLogin`。
+
+### 2.1 具名身份档案与作用域 Cookie 投影
+
+- `space.create` 参数：`name?`、`authMode?`（`shared` / `private` / `scoped` / `identity`；提供 `identity` 时可省略）、`identity?`（具名持久化档案名，目录 `user-data-dir/identities/<name>/`）、`inheritDomains?`（`authMode: "scoped"` 时必填）、`writeBack?`（默认 `false`，必须保持 `false`）、`viewport?`。
+- `agent.capabilities` 的 `supportedAuthModes` 列出当前内核支持的完整集合；旧内核可能只在 `authModes` 中返回 `shared` / `private`。
+- `scoped` 空间的 Cookie 库是**隔离副本**，空间内任何写入都不会回写主档案。
+
+### 2.2 登录态查询与人工登录交接
+
+- `space.authStatus`（MCP 工具 `space_auth_status`）：直接通过内核 CookieManager 返回某个空间在若干域名上的登录态 `logged_in` / `logged_out` / `unknown`，结果形如 `{ domain, status, expiresAt?, source }`（`source` 为 `site_rule` 或 `heuristic`）。**永不返回 Cookie 明文或 Token**；优先使用站点插件 `authHint` 规则，其次启发式。
+- `space.list` 传入 `domains` 时，每个空间会附带 `authSummary`（同样不含任何 Cookie 值），可在动手前快速判断哪个空间已登录。
+- `space.requestLogin`（MCP 工具 `space_request_login`）：在目标空间打开登录页，冻结 Agent 写入（`USER_ACTIVE`），弹出可见窗口并提供「我已登录，交回 AI」手动按钮，同时在 Cookie 与导航稳定 1–2 秒后自动交回；无窗口环境（headless Ozone）下**诚实返回 `ERR_VIEW_MOUNT_UNAVAILABLE`，不挂起、不修改控制状态**。
+- `space.completeLogin`：将控制权从登录交接交回 `AGENT_RUNNING`（`trigger` 可为 `manual_button` / `auto_cookie_stable` / `auto_navigation_stable`），并推送事件 `space.loginCompleted`。
 
 ## 3. 页面管理与感知优先级
 
@@ -32,7 +47,7 @@ description: Control the gador Chromium kernel over its 0600 Unix Domain Socket 
 - 原生标签双向移交与总览接口：`page.listNativeTabs`（总览区分 AI 标签与普通标签）、`page.attachActiveTab`（将用户已有网页直接交给 AI 接管并点亮标签光效）、`page.detachTab`（从 AI 收回标签且保持网页打开）、`page.focusTab`（聚焦指定或下一个 AI 原生标签）
 
 **感知与操控推荐顺序（省 Token、高稳定）：**
-1. **优先 WebMCP / 高层网页链接 MCP 工具**：若通过 `gador-mcp` 接入（无守护进程时自动拉起），可直接调用仅限网页链接的自操作工具 `browser_navigate`、`browser_snapshot`、`browser_get_links`、`browser_click`、`browser_type`、`browser_press_key`、`browser_scroll`、`browser_screenshot`；
+1. **优先 WebMCP / 高层网页链接 MCP 工具**：若通过 `gador-mcp` 接入（无守护进程时自动拉起），可直接调用仅限网页链接的自操作工具 `browser_navigate`、`browser_snapshot`、`browser_get_links`、`browser_click`、`browser_type`、`browser_press_key`、`browser_scroll`、`browser_screenshot`、`browser_wait_for`（等待元素或文本达到 `visible`/`hidden`/`present`/`absent`，超时返回 `{ matched: false, timedOut: true }` 不抛错）；其中 `browser_snapshot` 会自动遍历同源 `iframe` 内的表单与 `contenteditable`/`designMode` 富文本编辑器（如 UEditor、TinyMCE、Quill 等），产出 `iframeSelector >>> innerSelector` 链式选择器供 `browser_type` 与 `browser_click` 直接使用；
 2. **其次 Site Plugins / 原生紧凑快照**：使用稳定语义定位器或快照 `@ref`（跨同源/跨域 OOPIF 统一编号，默认不开启 `Runtime.enable`）；
 3. **底层受控 CDP**：仅在必要时通过 `cdp.send` 对已登记的 `pageId` 发送指令（个人浏览器标签页物理不可达，越权访问会返回 `ERR_TARGET_OUT_OF_SCOPE`）；
 4. **按需截图**：仅在 Canvas / 视觉校验场景截屏。
@@ -52,6 +67,17 @@ description: Control the gador Chromium kernel over its 0600 Unix Domain Socket 
 接口与状态流转：
 - `takeover.request` → 进入 `USER_ACTIVE`（写操作与截屏会被内核拒绝并返回 `ERR_HUMAN_IN_CONTROL`，此时应暂停等待，不要死循环重试）；
 - 用户完成操作并交回，或调用 `takeover.release` → 恢复 `AGENT_RUNNING`，**恢复后务必重新抓取页面最新状态再继续**。
+
+### 守护进程自动晋升（`gador --promote` / `gador-ctl promote`）
+
+无窗口守护态（`runtimeMode: "daemon"` 且 `viewMountAvailable: false`）无法热挂载真实窗口；此时人机协作接口会先尝试**把守护进程热晋升为可显示的桌面态**再继续：
+
+- **手动晋升**：`gador --promote`（等价 CLI：`gador-ctl promote`）；启动器把自身路径以 `--launcher` 传给 `clients/cli/gador-promote.mjs`，其余参数原样透传。
+- **自动晋升触发点**：MCP 工具 `takeover_request`、`page_attach_view`，以及 `browser_type` / `browser_click` / `browser_press_key` / `cdp_send` 被敏感围栏拦截（`ERR_SENSITIVE_ACTION_REQUIRES_HUMAN`）时；晋升成功后自动重连并重新注册 Agent 租约，随后立即执行对应原语（`takeover.request` / `page.attachView`）。
+- **退出自动晋升**：设置环境变量 `GADOR_AUTO_PROMOTE=0` 后不再重启内核，接口如实透传原始错误（如 `ERR_VIEW_MOUNT_UNAVAILABLE`）。
+- **`private`（OTR）空间护栏**：晋升会重启内核，内存态 `OTRProfile` 无法跨重启存活；默认**绝不静默重置**私密空间，晋升会被拦截并标记 `privateOtrPromoteBlocked` / `promoteBlockedReason`，仅当 `takeover_request` 显式传入 `allowPrivateReset: true` 时才允许。
+- **结果与阻断原因均可机读**：晋升成功时返回（或在错误 `data` 上附带）`promoted: true`、`viewMounted: true`、新的 `spaceId` / `pageId`、`previousSpaceId` / `previousPageId`、`displayPlatform` 与 `notice`；被阻断时（如检测不到显示器 `no_display`）工具错误的 `code` 与 `data` 会给出结构化原因。敏感拦截路径始终保留原始 `ERR_SENSITIVE_ACTION_REQUIRES_HUMAN`，仅在 `data` 上附加晋升上下文（失败时为 `data.promoteError`）。
+- **晋升后务必重新抓取状态**：内核已重启，页面与空间 ID 可能变化，先 `page.list` / `space.list` 再继续，不要复用旧 `pageId`；若被 `no_display` 阻断，说明守护进程启动时既无 `WAYLAND_DISPLAY` / `DISPLAY`，`XDG_RUNTIME_DIR`（未设置时回退 `/run/user/<uid>`）下也没有唯一可用的 Wayland socket，应请用户先进入桌面会话再重试。
 
 ## 5. 独立 VPN 与防系统网络干扰（仅限 VPN 开放 AI 修改 + 修改前强制备份）
 
@@ -130,9 +156,51 @@ Gador 将 **隐私与指纹防护** 设计为独立可插拔模块 `privacy-shie
 4. **同域名/子域名跳转与跨站宿主授权**：
    - AI 在已开放页面内允许同主域名与子域名跳转（如 `docs.example.com` ↔ `api.example.com`）；
    - 试图主动跳转到不同主域名时会被内核拦截并返回 `ERR_CROSS_DOMAIN_REQUIRES_HOST_APPROVAL`，同时推送审批请求至工具栏与 `chrome://settings/#gador-ai`；
-   - 宿主通过 `page.listPendingNavigations` 查看并通过 `page.approveNavigation` 选择 `allow_once` / `allow_domain` / `deny`。
+   - 宿主通过 `page.listPendingNavigations` 查看并通过 `page.approveNavigation` 选择 `allow_once` / `allow_domain` / `deny`；
+   - `page.approveNavigation` 可附带 `persistGlobal: true`，在放行的同时把目标域名写入全局跨站登录/验证白名单；
+   - 宿主调用 `takeover.request` 时可附带 `approvePendingNavigation: true` + `requestId`，一次性「接管并放行」挂起的跨站登录/验证跳转。
+5. **全局跨站登录/验证白名单（仅宿主接口）**：
+   - `navigation.getAllowedDomains`：读取全局白名单域名；
+   - `navigation.addAllowedDomain` / `navigation.removeAllowedDomain`：新增 / 移除单个域名；
+   - `navigation.setAllowedDomains`：整体替换（去重）全局白名单；
+   - 白名单仅放行跨站跳转；密码、银行卡、支付等敏感围栏仍硬拦截并强制 `USER_ACTIVE`。
 
-## 9. 标准错误码速查
+## 9. 出站域名审计/拦截、写策略围栏与账号级高危围栏
+
+Gador 内核在网络层与交互语义层为每个 AgentSpace 提供三道硬围栏：**出站域名审计/拦截（egress）**、**空间写策略（writePolicy）** 与**账号级高危交互拦截**。
+
+### 9.1 出站策略（`EgressPolicy`）与写策略（`WritePolicy`）
+
+| 枚举 | 取值 | 语义 |
+| :--- | :--- | :--- |
+| `EgressPolicy` | `"audit"` | 只审计：跨站/高危出站请求全部记录，不拦截 |
+| `EgressPolicy` | `"enforce_exfil"`（默认） | 拦截高危外发（携带凭证的跨站 POST/beacon/websocket 等），其余仅审计 |
+| `EgressPolicy` | `"enforce_strict"` | 严格：未在白名单内的跨站出站请求一律拦截 |
+| `WritePolicy` | `"read_only"` | 空间只读：`Input.*`、`DOM.set*`、`Runtime.evaluate` 等写入/执行类 CDP 被拒（`ERR_WRITE_POLICY_DENIED`），只读感知请用内核内置 `page.snapshot` |
+| `WritePolicy` | `"confirm"` | 写入/执行类操作必须由宿主确认，内核自动切 `USER_ACTIVE` 并返回 `ERR_SENSITIVE_ACTION_REQUIRES_HUMAN` |
+| `WritePolicy` | `"full"`（默认） | 允许正常写入（密码/支付/账号高危围栏仍然硬拦截） |
+
+> 覆盖范围与网络层边界：`enforce_exfil` / `enforce_strict` 覆盖文档导航（含重定向）、文档子资源（`fetch` / `XHR` / `<img>` / 表单等）、DedicatedWorker / SharedWorker / ServiceWorker 子资源、`sendBeacon`（keepalive）、页面与 Worker/ServiceWorker 发起的 WebSocket 及 `WebTransport`（`WillCreateWebTransport`），且 `enforce_strict` 额外禁止注册 ServiceWorker。有绑定帧的请求直接按 `WebContents` 指针归属判定，个人标签页零开销跳过；无帧的 SharedWorker / ServiceWorker 请求按完整 Origin（scheme + host + port）精确匹配且在检测到同 Origin 个人标签页时不写入 Agent 审计桶，防止个人流量隐私泄露。WebRTC 的 STUN/TURN 与 DataChannel 不经过 Chromium `URLLoader`，因此不在 HTTP 出站节流器覆盖范围内，统一由独立隧道与 `webrtcPolicy: disable_non_proxied_udp` 策略约束。
+
+### 9.2 只读审计接口（AI 可用）
+
+- `egress.get_summary`（MCP：`egress_get_summary`）：按页面聚合的出站域名表，返回 `{ summaries: [{ spaceId, pageId, totalRequests, crossSiteRequests, blockedRequests, evictedHosts, hosts: [...] }] }`；
+- `egress.get_events`（MCP：`egress_get_events`）：最近跨站/高危/被拦截明细 `{ events: [{ timestampMs, spaceId, pageId, url, host, registrableDomain, method, kind, crossSite, highRisk, action, egressPolicy, writePolicy, reason }] }`，`limit` 默认 100、上限 500；
+- `egress.get_policy`（MCP：`egress_get_policy`）：查询生效策略 `{ spaceId, pageId?, spaceEgressPolicy, pageEgressPolicyOverride, egressPolicy, writePolicy, spaceAllowedDomains, pageAllowedDomains, globalAllowedDomains, allowedDomains }`；不传 `spaceId` / `pageId` 时返回 `{ policies: [...] }`。
+
+### 9.3 策略修改（**仅宿主机**，严禁暴露给 MCP）
+
+- `egress.set_policy`：**Host-only**。参数 `{ spaceId?, pageId?, egressPolicy?, policy?, writePolicy?, allowedDomains?, addAllowedDomains?, removeAllowedDomains?, clearPageOverride?, fromHost: true }`；
+- 硬边界：MCP Server **绝不注册**任何可改策略/白名单的工具，AI 也无法伪造 `fromHost`（已注册 Agent 连接会被永久锁定为非宿主）；非宿主调用返回 `ERR_HOST_ONLY_METHOD`；
+- 宿主入口：`gador-ctl egress set --space <id> [--page <id>] [--egress-policy audit|enforce_exfil|enforce_strict] [--write-policy read_only|confirm|full] [--allow <domain>] [--remove-allow <domain>] [--allowed-domains d1,d2] [--clear-page-override]`，以及 `Gador 设置 → AI` 面板的「出站策略与写策略围栏」卡片（`chrome://settings/#gador-ai`）；扩展来源（`chrome-extension://`）一律禁止调用。
+
+### 9.4 内置只读快照与账号级高危交互拦截
+
+- `page.snapshot`：内核内置只读快照（不接受任意 JS），返回 `{ pageId, url, title, textExcerpt, elements, builtinReadOnly: true }`；在 `writePolicy: "read_only"` 下仍可用，应优先于 `Runtime.evaluate` 抓取页面；
+- `page.checkInteraction`：交互语义层高危校验，参数 `{ pageId, elementText?, ariaLabel?, formAction?, href? }`；命中「退出登录 / 删除账号 / 删除仓库 / 提交订单 / 立即支付 / sign out / delete account / place order …」等账号高危标签或敏感表单/链接目标时，内核**立即将空间切为 `USER_ACTIVE`** 并返回 `ERR_SENSITIVE_ACTION_REQUIRES_HUMAN`；
+- MCP 工具 `browser_click`（按选择器/文本/坐标定位后）与 `browser_press_key`（`Enter` 提交前）会在真正发出 `Input.*` 之前先调用 `page.checkInteraction`；一旦命中就交由人工，**绝不发出点击/回车**。遇到该错误时请调用 `takeover_request` 等待用户完成，不要重试或尝试绕过。
+
+## 10. 标准错误码速查
 
 - `ERR_INVALID_PARAMS`：参数非法（如对 `shared` 空间设置独立隧道）
 - `ERR_METHOD_NOT_FOUND`：方法不存在
@@ -141,6 +209,7 @@ Gador 将 **隐私与指纹防护** 设计为独立可插拔模块 `privacy-shie
 - `ERR_HUMAN_IN_CONTROL`：当前处于 `USER_ACTIVE` 人工操作中，暂停写入等待交回
 - `ERR_SENSITIVE_ACTION_REQUIRES_HUMAN`：触发密码/银行卡/支付安全围栏，内核已自动强制交由人工接管（`USER_ACTIVE`）
 - `ERR_DOMAIN_DENIED`：命中内部存储/敏感 CDP/本地域名安全黑名单（如 `chrome://password-manager`、`chrome://settings/payments`、`file://`、`Autofill.*`）
+- `ERR_WRITE_POLICY_DENIED`：空间 `writePolicy` 为 `read_only`，写入/执行类 CDP（`Input.*`、`DOM.set*`、`Runtime.evaluate` 等）被拒；只读感知请改用内核内置 `page.snapshot`
 - `ERR_TUNNEL_DISCONNECTED_FAIL_CLOSED`：VPN 断开触发 Fail-Closed 保护
 - `ERR_DIALOG_NOT_OPEN`：当前无待处理的 JS 对话框
 - `ERR_AGENT_NOT_FOUND`：指定的 Agent 会话不存在或已断开
@@ -149,6 +218,10 @@ Gador 将 **隐私与指纹防护** 设计为独立可插拔模块 `privacy-shie
 - `ERR_HOST_ONLY_METHOD`：仅宿主可调用的管理接口（如 `page.assign`、`page.setPersistent`、`page.approveNavigation`、踢出其他 Agent），已注册 AI 连接不可越权调用或伪造 `fromHost`
 - `ERR_CROSS_DOMAIN_REQUIRES_HOST_APPROVAL`：AI 试图跨主域名跳转，已挂起等待宿主审批
 - `ERR_VIEW_MOUNT_UNAVAILABLE`：当前运行环境（如 headless Ozone）不支持真实顶层视图挂载，`page.attachView` 或带 `pageId` 的 `takeover.request` 会直接失败且不修改任何控制状态
+- `ERR_PROMOTE_FAILED`：守护进程晋升失败（例如启动器缺失、状态快照失败或拉起新进程报错），原守护进程会尽量保持不被破坏
+- `ERR_PROMOTE_TIMEOUT`：晋升后的新内核在超时窗口内未达到 `viewMountAvailable: true` 就绪态（错误 `data.snapshotPath` 会保留崩溃前快照路径）
+- `ERR_PROMOTE_LOCK_TIMEOUT`：等待同一配置目录的跨进程晋升锁 `.gador-promote.lock` 超时
+- `ERR_PROMOTE_REFUSED`：目标配置目录的持锁进程并非可验证的无窗守护进程（如桌面浏览器、自身/祖先进程或无法终止），出于安全护栏拒绝停机
 - `ERR_INTERNAL`：内核内部异常
 
 > 扩展参考文档：

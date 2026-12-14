@@ -89,6 +89,16 @@ const ALLOWED_RPC_METHODS = new Set([
   "page.claim",
   "page.listPendingNavigations",
   "page.approveNavigation",
+  "navigation.getAllowedDomains",
+  "navigation.addAllowedDomain",
+  "navigation.removeAllowedDomain",
+  "navigation.setAllowedDomains",
+  "page.snapshot",
+  "page.checkInteraction",
+  "egress.get_summary",
+  "egress.get_events",
+  "egress.get_policy",
+  "egress.set_policy",
   "takeover.request",
   "takeover.release",
   "dialog.handle",
@@ -316,6 +326,29 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+// Tolerate every plausible kernel reply shape for navigation.getAllowedDomains
+// ({ domains } | { allowedDomains } | { globalAllowedDomains } | string[]) and
+// always return a clean deduplicated string[].
+function normalizeDomainList(raw) {
+  let list = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (raw && typeof raw === "object") {
+    const candidate =
+      raw.domains ?? raw.allowedDomains ?? raw.globalAllowedDomains ?? raw.result;
+    if (Array.isArray(candidate)) list = candidate;
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const domain = String(item || "").trim();
+    if (!domain || seen.has(domain)) continue;
+    seen.add(domain);
+    out.push(domain);
+  }
+  return out;
+}
+
 async function readJsonBody(req, maxBytes = 1024 * 1024) {
   const chunks = [];
   let total = 0;
@@ -428,16 +461,32 @@ export async function startGadorUiServer({
     }
 
     // 2. Block cross-origin browser requests (loopback CSRF protection);
-    // allow our bundled Gador extension and Chromium's fused chrome://settings WebUI
+    // require exact scheme + loopback host + this UI server's bound port so
+    // an arbitrary localhost:<otherPort> page (e.g. localhost:3000) can NEVER
+    // invoke host-privileged /api/rpc mutations.
+    const isSameUiLoopbackUrl = (parsedUrl) => {
+      if (parsedUrl.protocol !== "http:") return false;
+      const hostOk =
+        parsedUrl.hostname === "127.0.0.1" ||
+        parsedUrl.hostname === "localhost" ||
+        parsedUrl.hostname === "[::1]";
+      if (!hostOk) return false;
+      const urlPort = parsedUrl.port ? Number(parsedUrl.port) : 80;
+      return Number.isInteger(addrPort) && addrPort > 0 && urlPort === addrPort;
+    };
     const origin = req.headers.origin;
     let isExtensionOrigin = false;
+    let extensionOriginId = "";
     if (origin) {
       try {
         const originUrl = new URL(origin);
-        const isLoopback = originUrl.hostname === "127.0.0.1" || originUrl.hostname === "localhost";
+        const isLoopback = isSameUiLoopbackUrl(originUrl);
         const isExtension = originUrl.protocol === "chrome-extension:";
         const isChromeSettings = origin === "chrome://settings";
         isExtensionOrigin = isExtension;
+        if (isExtension) {
+          extensionOriginId = String(originUrl.hostname || "").trim().toLowerCase();
+        }
         if (!isLoopback && !isExtension && !isChromeSettings) {
           sendJson(res, 403, { error: "Forbidden cross-origin access" });
           return;
@@ -457,10 +506,10 @@ export async function startGadorUiServer({
         return;
       }
     } else if (req.headers.referer) {
-      // Secondary CSRF defense: reject requests carrying a cross-site Referer without Origin
+      // Secondary CSRF defense: reject requests carrying a cross-site or cross-port Referer without Origin
       try {
         const refUrl = new URL(req.headers.referer);
-        const refLoopback = refUrl.hostname === "127.0.0.1" || refUrl.hostname === "localhost";
+        const refLoopback = isSameUiLoopbackUrl(refUrl);
         const refAllowed =
           refLoopback ||
           refUrl.protocol === "chrome-extension:" ||
@@ -993,13 +1042,26 @@ export async function startGadorUiServer({
 
       if (req.method === "GET" && url.pathname === "/api/state") {
         await ensureConnected();
-        const [capabilities, spacesRes, pagesRes, networkRes, agentsRes, navRes] = await Promise.all([
+        const [
+          capabilities,
+          spacesRes,
+          pagesRes,
+          networkRes,
+          agentsRes,
+          navRes,
+          allowedDomainsRes,
+        ] = await Promise.all([
           client.capabilities(),
           client.listSpaces(),
           client.call("page.list", { fromHost: true }),
           client.getNetworkStatus(),
           client.call("agent.list", { fromHost: true }).catch(() => ({ agents: [], waitingCount: 0 })),
           client.call("page.listPendingNavigations", { fromHost: true }).catch(() => ({ requests: [] })),
+          // Global cross-site login/verification allowlist is host-only and may not
+          // exist on older kernels: fall back to an empty list instead of failing /api/state.
+          client
+            .call("navigation.getAllowedDomains", { fromHost: true })
+            .catch(() => ({ domains: [] })),
         ]);
         sendJson(res, 200, {
           connected: true,
@@ -1011,11 +1073,27 @@ export async function startGadorUiServer({
           agents: agentsRes.agents || [],
           waitingAgentCount: agentsRes.waitingCount || 0,
           pendingNavigations: navRes.requests || [],
+          globalAllowedDomains: normalizeDomainList(allowedDomainsRes),
         });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/rpc") {
+        // Hard CSRF/simple-request guard: require explicit application/json
+        // Content-Type so text/plain or form-encoded cross-origin requests
+        // without CORS preflight are always rejected.
+        const rawContentType = String(req.headers["content-type"] || "")
+          .trim()
+          .toLowerCase();
+        const mediaType = rawContentType.split(";")[0].trim();
+        if (mediaType !== "application/json") {
+          sendJson(res, 415, {
+            ok: false,
+            code: "ERR_UNSUPPORTED_MEDIA_TYPE",
+            error: "Content-Type must be application/json",
+          });
+          return;
+        }
         await ensureConnected();
         const body = await readJsonBody(req);
         if (!body.method || !ALLOWED_RPC_METHODS.has(body.method)) {
@@ -1025,21 +1103,63 @@ export async function startGadorUiServer({
           });
           return;
         }
+        // HARD BOUNDARY: egress policy / writePolicy / allowlist mutation is
+        // host-only and must NEVER be reachable from chrome-extension:// origins.
+        if (isExtensionOrigin && body.method === "egress.set_policy") {
+          sendJson(res, 403, {
+            ok: false,
+            code: "ERR_FORBIDDEN_EXTENSION_ORIGIN",
+            error:
+              "egress.set_policy (egressPolicy / writePolicy / allowlist mutation) cannot be called from chrome-extension:// origins",
+          });
+          return;
+        }
         // Third-party chrome-extension:// origins must NEVER invoke Host-level
-        // allocation, cross-domain approval, CDP, or tunnel mutation RPCs!
+        // allocation, cross-domain approval, CDP, tunnel mutation, or
+        // takeover.release (which would unlock security-enforced USER_ACTIVE).
+        // Only an explicitly allowlisted bundled extension ID via
+        // GADOR_ALLOWED_EXTENSION_IDS may invoke takeover.release.
         const EXTENSION_ALLOWED_RPCS = new Set([
           "takeover.request",
-          "takeover.release",
           "page.attachView",
           "page.detachView",
           "page.focusTab",
           "ui.getAppearance",
         ]);
-        if (isExtensionOrigin && !EXTENSION_ALLOWED_RPCS.has(body.method)) {
+        const allowedExtIds = new Set(
+          String(process.env.GADOR_ALLOWED_EXTENSION_IDS || "")
+            .split(",")
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean)
+        );
+        const extAllowedTakeoverRelease =
+          body.method === "takeover.release" &&
+          Boolean(extensionOriginId) &&
+          allowedExtIds.has(extensionOriginId);
+        if (
+          isExtensionOrigin &&
+          !EXTENSION_ALLOWED_RPCS.has(body.method) &&
+          !extAllowedTakeoverRelease
+        ) {
           sendJson(res, 403, {
             ok: false,
             code: "ERR_FORBIDDEN_EXTENSION_ORIGIN",
             error: `RPC method ${body.method} cannot be called from chrome-extension:// origins`,
+          });
+          return;
+        }
+        // takeover.request is extension-allowed for plain takeovers, but a third-party
+        // extension must NEVER piggy-back a host cross-domain navigation approval onto it.
+        if (
+          isExtensionOrigin &&
+          body.method === "takeover.request" &&
+          body?.params?.approvePendingNavigation
+        ) {
+          sendJson(res, 403, {
+            ok: false,
+            code: "ERR_FORBIDDEN_EXTENSION_ORIGIN",
+            error:
+              "takeover.request with approvePendingNavigation cannot be called from chrome-extension:// origins",
           });
           return;
         }

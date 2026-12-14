@@ -44,6 +44,47 @@ const ACCENT_PRESETS = [
   { id: "rose", label: "玫瑰粉", hex: "#f43f5e" },
 ];
 
+// Quick-Add presets for the global cross-site login/verification allowlist.
+const GLOBAL_IDP_SSO_PRESET_DOMAINS = [
+  "google.com",
+  "microsoftonline.com",
+  "live.com",
+  "apple.com",
+  "github.com",
+  "okta.com",
+  "auth0.com",
+  "onelogin.com",
+  "feishu.cn",
+  "dingtalk.com",
+  "qq.com",
+  "weixin.qq.com",
+];
+
+const GLOBAL_CAPTCHA_CDN_PRESET_DOMAINS = [
+  "cloudflare.com",
+  "hcaptcha.com",
+  "recaptcha.net",
+  "gstatic.com",
+  "geetest.com",
+  "arkoselabs.com",
+];
+
+// Accepts "example.com", "https://login.example.com/path", "*.example.com" …
+function normalizeDomainInput(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s) return "";
+  const host = s
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//, "")
+    .replace(/^\*+\./, "")
+    .replace(/[/?#].*$/, "")
+    .replace(/:\d+$/, "")
+    .replace(/\.$/, "");
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(host)) {
+    return "";
+  }
+  return host;
+}
+
 const state = {
   // mode: "appearance" (fused above native) | "ai" (full) | "vpn" (full) | "modules" (full)
   //     | "privacy" (banner above native) | "autofill" (banner) | "reset" (banner) | "native"
@@ -65,6 +106,10 @@ const state = {
     },
   },
   kernelState: { connected: false, spaces: [], pages: [], routes: [] },
+  globalAllowedDomains: [],
+  egressPolicies: [],
+  egressSummaries: [],
+  egressEvents: [],
   nativeTabs: [],
   vpnArchive: { profiles: [], backups: [], profilesPath: "~/.config/gador/vpn/profiles.json" },
   hostProxy: { enabled: false, detected: false, endpoint: "", source: "探测中…" },
@@ -1068,6 +1113,37 @@ function injectHostStyles(settingsUiShadow) {
       word-break: break-all;
     }
     .gd-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+    .gd-domain-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 100%;
+      padding: 3px 4px 3px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--gador-border-strong);
+      background: var(--gador-surface-2);
+      color: var(--gador-text);
+      font: 500 12px/1.35 var(--gador-font);
+    }
+    .gd-domain-tag > span { word-break: break-all; }
+    .gd-domain-tag button {
+      border: 0;
+      background: transparent;
+      color: var(--gador-text-dim);
+      cursor: pointer;
+      font-size: 14px;
+      line-height: 1;
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
+    .gd-domain-tag button:hover {
+      color: var(--gador-danger-text);
+      background: color-mix(in oklab, var(--gador-danger) 16%, transparent);
+    }
+    .gd-domain-tag button:focus-visible {
+      outline: none;
+      box-shadow: var(--gador-ring);
+    }
     .gd-empty {
       padding: 16px 20px;
       font-size: 12.5px;
@@ -1130,7 +1206,7 @@ function makeSegmented(options, current, onPick, compact = false, opts = {}) {
 }
 
 async function refreshAllData() {
-  const [appRes, stRes, vpnRes, hostProxyRes, skillRes, tabsRes, seRes, psRes, mwRes, modRes, customSettingsRes] = await Promise.allSettled([
+  const [appRes, stRes, vpnRes, hostProxyRes, skillRes, tabsRes, seRes, psRes, mwRes, modRes, customSettingsRes, egPolRes, egSumRes, egEvtRes] = await Promise.allSettled([
     apiRpc("ui.getAppearance"),
     apiGet("/api/state"),
     apiGet("/api/vpn/store"),
@@ -1142,6 +1218,10 @@ async function refreshAllData() {
     apiGet("/api/media-watch"),
     apiGet("/api/modules"),
     apiGet("/api/custom-settings"),
+    // Read-only egress audit / write-policy fence (older kernels: tolerated).
+    apiRpc("egress.get_policy"),
+    apiRpc("egress.get_summary"),
+    apiRpc("egress.get_events", { limit: 50 }),
   ]);
   if (appRes.status === "fulfilled" && appRes.value) {
     state.appearance = {
@@ -1150,7 +1230,12 @@ async function refreshAllData() {
       nativeUi: { ...(state.appearance.nativeUi || {}), ...(appRes.value.nativeUi || {}) },
     };
   }
-  if (stRes.status === "fulfilled" && stRes.value) state.kernelState = stRes.value;
+  if (stRes.status === "fulfilled" && stRes.value) {
+    state.kernelState = stRes.value;
+    if (Array.isArray(stRes.value.globalAllowedDomains)) {
+      state.globalAllowedDomains = stRes.value.globalAllowedDomains;
+    }
+  }
   if (vpnRes.status === "fulfilled" && vpnRes.value) state.vpnArchive = vpnRes.value;
   if (hostProxyRes.status === "fulfilled" && hostProxyRes.value) state.hostProxy = hostProxyRes.value;
   if (skillRes.status === "fulfilled" && skillRes.value) state.skillInfo = skillRes.value;
@@ -1171,6 +1256,17 @@ async function refreshAllData() {
   }
   if (customSettingsRes.status === "fulfilled" && Array.isArray(customSettingsRes.value?.panels)) {
     state.customSettingsPanels = customSettingsRes.value.panels;
+  }
+  if (egPolRes.status === "fulfilled" && egPolRes.value) {
+    state.egressPolicies = Array.isArray(egPolRes.value.policies)
+      ? egPolRes.value.policies
+      : [egPolRes.value];
+  }
+  if (egSumRes.status === "fulfilled" && Array.isArray(egSumRes.value?.summaries)) {
+    state.egressSummaries = egSumRes.value.summaries;
+  }
+  if (egEvtRes.status === "fulfilled" && Array.isArray(egEvtRes.value?.events)) {
+    state.egressEvents = egEvtRes.value.events;
   }
   if (typeof sendWithPromise === "function") {
     try {
@@ -1598,10 +1694,342 @@ function renderAiView(root) {
                   renderGadorPanel();
                 },
               }),
+              el("button", {
+                type: "button",
+                class: "gd-btn primary",
+                text: "始终允许并加入全局白名单",
+                onClick: async () => {
+                  try {
+                    await apiRpc("page.approveNavigation", {
+                      requestId: req.requestId,
+                      decision: "allow_domain",
+                      executeNow: true,
+                      persistGlobal: true,
+                    });
+                    await refreshAllData();
+                    showToast(`已放行并将 ${req.targetDomain} 加入全局跨站白名单`);
+                    renderGadorPanel();
+                  } catch (e) {
+                    showToast(`操作失败：${e.message}`, true);
+                  }
+                },
+              }),
+              el("button", {
+                type: "button",
+                class: "gd-btn",
+                text: "接管并继续登录",
+                onClick: async () => {
+                  const spaceId =
+                    req.spaceId || pages.find((p) => p.pageId === req.pageId)?.spaceId;
+                  if (!spaceId) {
+                    showToast("无法定位该请求所属空间，请先在下方手动接管", true);
+                    return;
+                  }
+                  try {
+                    await apiRpc("takeover.request", {
+                      spaceId,
+                      pageId: req.pageId,
+                      reason: "host_login_takeover",
+                      approvePendingNavigation: true,
+                      requestId: req.requestId,
+                    });
+                    await refreshAllData();
+                    showToast(`已接管并放行跳转至 ${req.targetDomain}，请在页面中完成登录/验证`);
+                    renderGadorPanel();
+                  } catch (e) {
+                    showToast(`接管失败：${e.message}`, true);
+                  }
+                },
+              }),
             ]),
           ])
         )
       )
+    );
+  }
+
+  // 1b. Global cross-site login/verification allowlist (host-managed)
+  {
+    const globalDomains = Array.isArray(state.globalAllowedDomains)
+      ? state.globalAllowedDomains
+      : [];
+
+    const domainInput = el("input", {
+      class: "gd-input",
+      type: "text",
+      placeholder: "输入域名，如 accounts.google.com",
+      "aria-label": "新增全局白名单域名",
+    });
+
+    const addGlobalDomain = async (raw) => {
+      const domain = normalizeDomainInput(raw);
+      if (!domain) {
+        showToast("请输入合法域名（如 example.com）", true);
+        return;
+      }
+      try {
+        await apiRpc("navigation.addAllowedDomain", { domain });
+        await refreshAllData();
+        showToast(`已将 ${domain} 加入全局跨站白名单`);
+        renderGadorPanel();
+      } catch (e) {
+        showToast(`添加失败：${e.message}`, true);
+      }
+    };
+
+    const removeGlobalDomain = async (domain) => {
+      try {
+        await apiRpc("navigation.removeAllowedDomain", { domain });
+        await refreshAllData();
+        showToast(`已将 ${domain} 移出全局跨站白名单`);
+        renderGadorPanel();
+      } catch (e) {
+        showToast(`移除失败：${e.message}`, true);
+      }
+    };
+
+    const mergePresetDomains = async (preset, label) => {
+      const merged = Array.from(
+        new Set([...globalDomains, ...preset.map((d) => normalizeDomainInput(d)).filter(Boolean)])
+      );
+      try {
+        await apiRpc("navigation.setAllowedDomains", { domains: merged });
+        await refreshAllData();
+        const actualCount = Array.isArray(state.globalAllowedDomains)
+          ? state.globalAllowedDomains.length
+          : merged.length;
+        showToast(`${label}（当前共 ${actualCount} 个全局白名单域名）`);
+        renderGadorPanel();
+      } catch (e) {
+        showToast(`批量添加失败：${e.message}`, true);
+      }
+    };
+
+    domainInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        addGlobalDomain(domainInput.value);
+      }
+    });
+
+    root.appendChild(
+      el("div", {
+        class: "gd-section-label",
+        text: `全局跨站登录/验证白名单 (Global Allowed Domains)（${globalDomains.length}）`,
+      })
+    );
+    root.appendChild(
+      el("section", { class: "gd-card" }, [
+        el("div", { class: "gd-item stack" }, [
+          el("div", { class: "gd-item-info" }, [
+            el("strong", { text: "全局跨站登录/验证白名单 (Global Allowed Domains)" }),
+            el("span", {
+              text: "列在此处的域名（IdP / SSO、验证码与风控 CDN）允许 AI 页面直接跨站跳转，无需逐条宿主审批；仅宿主可修改，密码与支付围栏仍硬拦截。",
+            }),
+          ]),
+          globalDomains.length === 0
+            ? el("div", {
+                class: "gd-empty",
+                text: "暂无全局白名单域名。跨站登录/验证跳转仍会逐条进入宿主审批。",
+              })
+            : el(
+                "div",
+                { class: "gd-tags" },
+                globalDomains.map((d) =>
+                  el("span", { class: "gd-domain-tag" }, [
+                    el("span", { text: d }),
+                    el("button", {
+                      type: "button",
+                      text: "×",
+                      title: `移除 ${d}`,
+                      "aria-label": `移除 ${d}`,
+                      onClick: () => removeGlobalDomain(d),
+                    }),
+                  ])
+                )
+              ),
+        ]),
+        el("div", { class: "gd-item stack" }, [
+          el("div", { class: "gd-actions" }, [
+            domainInput,
+            el("button", {
+              type: "button",
+              class: "gd-btn primary",
+              text: "添加",
+              onClick: () => addGlobalDomain(domainInput.value),
+            }),
+          ]),
+          el("div", { class: "gd-actions" }, [
+            el("button", {
+              type: "button",
+              class: "gd-btn",
+              text: "一键添加常见 IdP / SSO 域名",
+              onClick: () =>
+                mergePresetDomains(GLOBAL_IDP_SSO_PRESET_DOMAINS, "已合并常见 IdP / SSO 域名"),
+            }),
+            el("button", {
+              type: "button",
+              class: "gd-btn",
+              text: "一键添加验证码 / 风控 CDN",
+              onClick: () =>
+                mergePresetDomains(
+                  GLOBAL_CAPTCHA_CDN_PRESET_DOMAINS,
+                  "已合并验证码 / 风控 CDN 域名"
+                ),
+            }),
+          ]),
+        ]),
+      ])
+    );
+  }
+
+  // 1c. Egress policy & write-policy fence (host-only controls + read-only audit)
+  {
+    const policies = Array.isArray(state.egressPolicies) ? state.egressPolicies : [];
+    const summaries = Array.isArray(state.egressSummaries) ? state.egressSummaries : [];
+    const events = Array.isArray(state.egressEvents) ? state.egressEvents : [];
+    const blockedEvents = events.filter((ev) => ev && ev.action && ev.action !== "allow");
+    const sumField = (list, field) =>
+      list.reduce((n, s) => n + (Number(s?.[field]) || 0), 0);
+    const totalBlocked = sumField(summaries, "blockedRequests");
+    const totalCrossSite = sumField(summaries, "crossSiteRequests");
+
+    const applyPolicy = async (spaceId, patch, okMsg) => {
+      try {
+        await apiRpc("egress.set_policy", { spaceId, ...patch });
+        await refreshAllData();
+        showToast(okMsg);
+        renderGadorPanel();
+      } catch (e) {
+        showToast(`策略更新失败：${e.message}`, true);
+      }
+    };
+
+    const labeled = (label, control) =>
+      el(
+        "div",
+        {
+          style: {
+            display: "flex",
+            alignItems: "center",
+            gap: "10px",
+            flexWrap: "wrap",
+          },
+        },
+        [
+          el("small", {
+            text: label,
+            style: {
+              minWidth: "56px",
+              fontSize: "12px",
+              color: "var(--gador-text-dim)",
+            },
+          }),
+          control,
+        ]
+      );
+
+    const formatEventTime = (ms) => {
+      const n = Number(ms);
+      if (!Number.isFinite(n) || n <= 0) return "--:--:--";
+      try {
+        return new Date(n).toLocaleTimeString();
+      } catch {
+        return "--:--:--";
+      }
+    };
+
+    root.appendChild(
+      el("div", {
+        class: "gd-section-label",
+        text: `出站策略与写策略围栏（${policies.length} 个空间 · 跨站 ${totalCrossSite} · 已拦截 ${totalBlocked}）`,
+      })
+    );
+    root.appendChild(
+      el("section", { class: "gd-card" }, [
+        el("div", { class: "gd-item stack" }, [
+          el("div", { class: "gd-item-info" }, [
+            el("strong", { text: "出站域名审计/拦截与写策略（仅宿主可改）" }),
+            el("span", {
+              text: "出站策略：audit 只审计、enforce_exfil 拦截高危外发、enforce_strict 拦截白名单外跨站；写策略：read_only 禁止写入与脚本执行（仅内置只读快照可用）、confirm 每次写入需宿主确认、full 正常写入。密码/支付/账号高危围栏始终硬拦截。",
+            }),
+          ]),
+        ]),
+        ...(policies.length === 0
+          ? [
+              el("div", {
+                class: "gd-empty",
+                text: "暂无 AgentSpace 出站策略数据（内核未连接或不支持 egress 审计）。",
+              }),
+            ]
+          : policies.map((pol) => {
+              const sp = spaces.find((s) => s.spaceId === pol.spaceId);
+              const sums = summaries.filter((s) => s.spaceId === pol.spaceId);
+              const allowedCount = Array.isArray(pol.allowedDomains)
+                ? pol.allowedDomains.length
+                : 0;
+              return el("div", { class: "gd-item stack" }, [
+                el("div", { class: "gd-item-info" }, [
+                  el("strong", { text: `${sp?.name || pol.spaceId}（${pol.spaceId}）` }),
+                  el("span", {
+                    text: `出站请求 ${sumField(sums, "totalRequests")} · 跨站 ${sumField(sums, "crossSiteRequests")} · 已拦截 ${sumField(sums, "blockedRequests")} · 允许域名 ${allowedCount} 个`,
+                  }),
+                ]),
+                labeled(
+                  "出站策略",
+                  makeSegmented(
+                    [
+                      { value: "audit", label: "audit", title: "只审计，不拦截" },
+                      { value: "enforce_exfil", label: "enforce_exfil", title: "拦截高危外发" },
+                      { value: "enforce_strict", label: "enforce_strict", title: "白名单外跨站一律拦截" },
+                    ],
+                    pol.spaceEgressPolicy || pol.egressPolicy,
+                    (value) =>
+                      applyPolicy(
+                        pol.spaceId,
+                        { egressPolicy: value },
+                        `已将 ${pol.spaceId} 出站策略设为 ${value}`
+                      ),
+                    true
+                  )
+                ),
+                labeled(
+                  "写策略",
+                  makeSegmented(
+                    [
+                      { value: "read_only", label: "read_only", title: "禁止写入与脚本执行" },
+                      { value: "confirm", label: "confirm", title: "每次写入需宿主确认" },
+                      { value: "full", label: "full", title: "允许正常写入" },
+                    ],
+                    pol.writePolicy,
+                    (value) =>
+                      applyPolicy(
+                        pol.spaceId,
+                        { writePolicy: value },
+                        `已将 ${pol.spaceId} 写策略设为 ${value}`
+                      ),
+                    true
+                  )
+                ),
+              ]);
+            })),
+        ...(blockedEvents.length === 0
+          ? []
+          : [
+              el("div", { class: "gd-item stack" }, [
+                el("div", { class: "gd-item-info" }, [
+                  el("strong", { text: `最近被拦截 / 需确认的出站请求（${blockedEvents.length}）` }),
+                ]),
+                ...blockedEvents.slice(0, 5).map((ev) =>
+                  el("div", { class: "gd-item-info" }, [
+                    el("span", {
+                      text: `${formatEventTime(ev.timestampMs)} · ${ev.host || ev.url || "-"} · ${ev.method || "GET"} ${ev.kind || ""} → ${ev.action}${ev.reason ? `（${ev.reason}）` : ""}`,
+                    }),
+                  ])
+                ),
+              ]),
+            ]),
+      ])
     );
   }
 

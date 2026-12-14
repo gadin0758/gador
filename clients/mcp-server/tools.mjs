@@ -23,6 +23,67 @@ import {
   restoreVpnBackup,
   upsertVpnProfile,
 } from "../protocol/vpn-store.mjs";
+import { promoteAndExecuteTakeover } from "../protocol/daemon-promote.mjs";
+import {
+  buildActiveFormSemanticsExpression,
+  buildClickLocateExpression,
+  buildElementSemanticsAtPointExpression,
+  buildSnapshotExpression,
+  buildTypeFocusExpression,
+} from "./dom-helpers.mjs";
+import {
+  collectSiteAuthHints,
+  findSiteLoginUrl,
+  normalizeAuthHint,
+} from "./site-plugins.mjs";
+import { validateWaitArgs, waitForCondition } from "./wait-for.mjs";
+
+function invalidParamsError(message) {
+  const err = new Error(message);
+  err.code = "ERR_INVALID_PARAMS";
+  return err;
+}
+
+const invalidParams = invalidParamsError;
+
+function normalizeDomainList(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const item of value) {
+    const domain = String(item ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/^\.+/, "");
+    if (domain && !out.includes(domain)) out.push(domain);
+  }
+  return out;
+}
+
+/**
+ * Merges site-plugin authHint rules with caller-supplied rules.
+ * A caller rule REPLACES the site-plugin rule for the same domain outright:
+ * it must never inherit stale cookieNames / cookiePrefixes /
+ * loggedOutCookieNames / require* flags / loginUrl from the plugin, otherwise
+ * the caller believes it overrode a rule that is still partially active.
+ */
+function mergeAuthHints(siteHints, callerHints) {
+  const byDomain = new Map();
+  for (const hint of Array.isArray(siteHints) ? siteHints : []) {
+    if (hint && typeof hint.domain === "string" && hint.domain) {
+      byDomain.set(hint.domain, { ...hint });
+    }
+  }
+  for (const raw of Array.isArray(callerHints) ? callerHints : []) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const domain = String(raw.domain ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/^\.+/, "");
+    if (!domain) continue;
+    byDomain.set(domain, normalizeAuthHint(domain, raw));
+  }
+  return [...byDomain.values()];
+}
 
 // Track fresh page_open timestamps so an immediate 0ms CDP call does not race
 // Chromium's initial about:blank -> target RenderFrameHost swap.
@@ -43,26 +104,220 @@ async function waitForInitialNavigationSettle(pageId, minSettleMs = 380) {
   pageOpenedAt.delete(pageId);
 }
 
+// Ensure err.data is a mutable plain object so promotion context can ride along
+// with the original kernel error without losing anything already attached.
+function ensureErrorData(err) {
+  const current = err.data;
+  if (current && typeof current === "object" && !Array.isArray(current)) {
+    return current;
+  }
+  const next = {};
+  if (current !== undefined && current !== null) {
+    next.previousData = current;
+  }
+  err.data = next;
+  return next;
+}
+
+const PROMOTION_RESULT_FIELDS = [
+  "promoted",
+  "alreadyCapable",
+  "viewMounted",
+  "spaceId",
+  "pageId",
+  "previousSpaceId",
+  "previousPageId",
+  "spaceIdMap",
+  "pageIdMap",
+  "restoredSharedSpaces",
+  "restoredSharedPages",
+  "failedSharedSpaces",
+  "failedSharedPages",
+  "lostPrivateSpaces",
+  "privateSessionReset",
+  "snapshotPath",
+  "displayPlatform",
+  "notice",
+];
+
+// Sensitive-input interception (ERR_SENSITIVE_ACTION_REQUIRES_HUMAN) fallback:
+// if the kernel runs as a windowless daemon that cannot hot-mount a real view,
+// try to promote it to a displayable daemon and request human takeover at once.
+// The original kernel error is always preserved; promotion context is only
+// attached to its data so the Agent can see what happened and what to do next.
+async function promoteOnSensitiveAction(client, pageId, err, ctx) {
+  if (err?.code !== "ERR_SENSITIVE_ACTION_REQUIRES_HUMAN") return;
+  try {
+    const result = await promoteAndExecuteTakeover(client, {
+      pageId,
+      reason: "sensitive_action_requires_human",
+      mode: "sensitive",
+      onAfterPromote: ctx?.onAfterPromote,
+      promoteOptions: ctx?.socketPath ? { socketPath: ctx.socketPath } : {},
+    });
+    if (
+      result?.promoted ||
+      (result?.alreadyCapable && (result?.pageId || result?.spaceId))
+    ) {
+      const data = ensureErrorData(err);
+      for (const key of PROMOTION_RESULT_FIELDS) {
+        if (result[key] !== undefined) data[key] = result[key];
+      }
+    }
+  } catch (pErr) {
+    const data = ensureErrorData(err);
+    if (
+      pErr?.data &&
+      typeof pErr.data === "object" &&
+      (pErr.data.promoted ||
+        (pErr.data.alreadyCapable &&
+          (pErr.data.previousPageId || pErr.data.pageId || pErr.data.spaceId)))
+    ) {
+      for (const key of PROMOTION_RESULT_FIELDS) {
+        if (pErr.data[key] !== undefined) data[key] = pErr.data[key];
+      }
+    }
+    data.promoteError = {
+      code: pErr?.code || "ERR_PROMOTE_FAILED",
+      message: pErr?.message || String(pErr),
+      data: pErr?.data,
+    };
+  }
+}
+
+// ---- Built-in read-only snapshot + semantic interaction guard helpers ----
+
+const INTERACTION_SEMANTIC_KEYS = [
+  "elementText",
+  "ariaLabel",
+  "formAction",
+  "href",
+];
+
+function parseJsonString(raw) {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function pickInteractionSemantics(parsed) {
+  if (!parsed || typeof parsed !== "object") return null;
+  const out = {};
+  for (const key of INTERACTION_SEMANTIC_KEYS) {
+    const value = parsed[key];
+    if (typeof value === "string" && value.trim()) out[key] = value;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function hasBuiltinSnapshotContent(res) {
+  if (!res || typeof res !== "object") return false;
+  const elements = Array.isArray(res.elements) ? res.elements : [];
+  const text = String(res.textExcerpt ?? res.text ?? "");
+  return elements.length > 0 || text.trim().length > 0;
+}
+
+async function isWritePolicyReadOnly(client, pageId) {
+  if (typeof client?.call !== "function") return false;
+  try {
+    const res = await client.call("egress.get_policy", { pageId });
+    return String(res?.writePolicy || "") === "read_only";
+  } catch {
+    return false;
+  }
+}
+
+// Semantic-layer high-risk interaction guard. Runs BEFORE any Input.* event
+// is dispatched: a hit returns ERR_SENSITIVE_ACTION_REQUIRES_HUMAN (kernel
+// already switched the space to USER_ACTIVE) and the caller must NOT click.
+// Old kernels without page.checkInteraction (ERR_METHOD_NOT_FOUND) are
+// transparently ignored; every other non-sensitive error is left to the real
+// action, which surfaces the canonical kernel error.
+// The rethrown error is promoted by the caller's catch via
+// promoteOnSensitiveAction().
+async function guardInteraction(client, pageId, semantics) {
+  if (!semantics) return;
+  if (typeof client?.call !== "function") return;
+  try {
+    await client.call("page.checkInteraction", { pageId, ...semantics });
+  } catch (err) {
+    if (err?.code === "ERR_SENSITIVE_ACTION_REQUIRES_HUMAN") throw err;
+  }
+}
+
+async function probeElementSemanticsAtPoint(client, pageId, x, y) {
+  if (typeof client?.sendCdp !== "function") return null;
+  try {
+    const res = await client.sendCdp(pageId, "Runtime.evaluate", {
+      expression: buildElementSemanticsAtPointExpression(x, y),
+      returnByValue: true,
+    });
+    const parsed = parseJsonString(res?.result?.value);
+    if (!parsed || parsed.ok !== true) return null;
+    return pickInteractionSemantics(parsed);
+  } catch (err) {
+    if (err?.code === "ERR_SENSITIVE_ACTION_REQUIRES_HUMAN") throw err;
+    return null;
+  }
+}
+
+async function probeActiveFormSemantics(client, pageId) {
+  if (typeof client?.sendCdp !== "function") return null;
+  try {
+    const res = await client.sendCdp(pageId, "Runtime.evaluate", {
+      expression: buildActiveFormSemanticsExpression(),
+      returnByValue: true,
+    });
+    const parsed = parseJsonString(res?.result?.value);
+    if (!parsed || parsed.ok !== true) return null;
+    return pickInteractionSemantics(parsed);
+  } catch (err) {
+    if (err?.code === "ERR_SENSITIVE_ACTION_REQUIRES_HUMAN") throw err;
+    return null;
+  }
+}
+
 export const CORE_MCP_TOOLS = [
   {
     name: "browser_capabilities",
     description:
-      "Inspect gador kernel capabilities, protocol version, runtimeMode (daemon/desktop), supported authModes (shared/private), and independent VPN policies. Call this first.",
+      "Inspect gador kernel capabilities, protocol version, runtimeMode (daemon/desktop), supported authModes (shared/private/scoped/identity), and independent VPN policies. Call this first.",
     inputSchema: { type: "object", properties: {} },
     invoke: (client) => client.capabilities(),
   },
   {
     name: "space_create",
     description:
-      "Create an isolated AgentSpace completely detached from the user's personal tab strip. Use authMode='shared' to reuse logged-in state without polluting personal history, or authMode='private' for zero-cookie ephemeral OTR isolation.",
+      "Create an isolated AgentSpace completely detached from the user's personal tab strip. authMode='shared' reuses logged-in state without polluting personal history; authMode='private' is zero-cookie ephemeral OTR isolation; authMode='identity' uses a named persistent profile under user-data-dir/identities/<name>/ (pass identity); authMode='scoped' projects main-profile cookies one-way read-only for inheritDomains (writeBack must stay false to prevent main-profile lock/logout contamination).",
     inputSchema: {
       type: "object",
       properties: {
         name: { type: "string", description: "Human-readable workspace label." },
         authMode: {
           type: "string",
-          enum: ["shared", "private"],
-          description: "shared = persistent Profile login; private = isolated OTRProfile.",
+          enum: ["shared", "private", "scoped", "identity"],
+          description:
+            "shared = persistent Profile login; private = isolated OTRProfile; scoped = one-way read-only cookie projection for inheritDomains; identity = named persistent profile. Required unless identity is provided.",
+        },
+        identity: {
+          type: "string",
+          description:
+            "Named persistent profile name (stored under user-data-dir/identities/<name>/). Implies authMode='identity' when authMode is omitted.",
+        },
+        inheritDomains: {
+          type: "array",
+          items: { type: "string" },
+          description: "Domains whose main-profile cookies are projected read-only into a scoped space (required for authMode='scoped').",
+        },
+        writeBack: {
+          type: "boolean",
+          default: false,
+          description:
+            "Whether scoped cookie projection may write back to the main profile. Must stay false (true is rejected by the kernel) to prevent main-profile lock/logout contamination.",
         },
         viewport: {
           type: "object",
@@ -72,15 +327,124 @@ export const CORE_MCP_TOOLS = [
           },
         },
       },
-      required: ["authMode"],
+      anyOf: [{ required: ["authMode"] }, { required: ["identity"] }],
     },
-    invoke: (client, args) => client.createSpace(args),
+    invoke: (client, args) => {
+      const params =
+        args && typeof args === "object" && !Array.isArray(args) ? { ...args } : {};
+      for (const key of [
+        "name",
+        "authMode",
+        "identity",
+        "inheritDomains",
+        "writeBack",
+        "viewport",
+      ]) {
+        if (params[key] === undefined) delete params[key];
+      }
+      if (params.authMode === undefined && params.identity === undefined) {
+        throw invalidParams(
+          "space_create requires authMode (shared | private | scoped | identity) or a named identity"
+        );
+      }
+      return client.createSpace(params);
+    },
   },
   {
     name: "space_list",
-    description: "List all active AgentSpaces, their authMode, and current controlState.",
-    inputSchema: { type: "object", properties: {} },
-    invoke: (client) => client.listSpaces(),
+    description:
+      "List all active AgentSpaces, their authMode, and current controlState. Pass domains to also receive a per-space authSummary (logged_in | logged_out | unknown) computed from site-plugin authHints, without bloating browser_capabilities.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        domains: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional domains to evaluate; when provided each space returns an authSummary for them.",
+        },
+      },
+    },
+    invoke: (client, args) => {
+      const domains = normalizeDomainList(args?.domains);
+      if (!domains.length) return client.listSpaces();
+      return client.listSpaces({ domains, authHints: collectSiteAuthHints() });
+    },
+  },
+  {
+    name: "space_auth_status",
+    description:
+      "Check login status (logged_in | logged_out | unknown) for one or more domains in a space directly via the kernel CookieManager. Never returns cookie plaintext or tokens. Prioritizes site-plugin authHint rules (source=site_rule), then heuristic (source=heuristic).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spaceId: { type: "string", description: "Target AgentSpace ID." },
+        domains: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          description: "Domains to evaluate (non-empty).",
+        },
+        authHints: {
+          type: "array",
+          items: { type: "object" },
+          description:
+            "Optional auth rule objects ({ domain, loginUrl?, cookieNames, cookiePrefixes, loggedOutCookieNames, requireHttpOnly, requireSecure }). A caller rule replaces the site-plugin rule for the same domain; other domains keep their site-plugin rules.",
+        },
+      },
+      required: ["spaceId", "domains"],
+    },
+    invoke: (client, args) => {
+      const spaceId = typeof args?.spaceId === "string" ? args.spaceId.trim() : "";
+      if (!spaceId) throw invalidParams("space_auth_status requires spaceId");
+      const domains = normalizeDomainList(args?.domains);
+      if (!domains.length) {
+        throw invalidParams("space_auth_status requires a non-empty domains array");
+      }
+      const authHints = mergeAuthHints(collectSiteAuthHints(), args?.authHints);
+      return client.spaceAuthStatus(spaceId, domains, authHints);
+    },
+  },
+  {
+    name: "space_request_login",
+    description:
+      "Open the login page for a domain in the target space, freeze agent mutations (USER_ACTIVE), and pop up a visible window with a manual \"我已登录，交回 AI\" button plus automatic Cookie + navigation handback after 1-2s stability. Fails honestly with ERR_VIEW_MOUNT_UNAVAILABLE in headless environments without hanging.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spaceId: { type: "string", description: "Target AgentSpace ID." },
+        domain: { type: "string", description: "Domain that needs a human login." },
+        loginUrl: {
+          type: "string",
+          description:
+            "Explicit login URL; defaults to the matching site-plugin authHint.loginUrl.",
+        },
+        stableMs: {
+          type: "integer",
+          minimum: 500,
+          maximum: 5000,
+          description: "Cookie/navigation stability window before automatic handback (500..5000 ms).",
+        },
+      },
+      required: ["spaceId", "domain"],
+    },
+    invoke: (client, args) => {
+      const spaceId = typeof args?.spaceId === "string" ? args.spaceId.trim() : "";
+      const domain = typeof args?.domain === "string" ? args.domain.trim() : "";
+      if (!spaceId) throw invalidParams("space_request_login requires spaceId");
+      if (!domain) throw invalidParams("space_request_login requires domain");
+      const explicitUrl =
+        typeof args?.loginUrl === "string" && args.loginUrl.trim()
+          ? args.loginUrl.trim()
+          : null;
+      const loginUrl =
+        explicitUrl || findSiteLoginUrl(domain) || undefined;
+      const authHints = collectSiteAuthHints();
+      return client.requestLogin(spaceId, domain, loginUrl, {
+        authHints,
+        stableMs: args?.stableMs,
+      });
+    },
   },
   {
     name: "space_close",
@@ -144,7 +508,7 @@ export const CORE_MCP_TOOLS = [
   {
     name: "page_attach_view",
     description:
-      "Hot-mount an Agent page into the expandable Agent Space window so the user can observe live (interactive=false) or immediately take over and interact (interactive=true).",
+      "Hot-mount an Agent page into the expandable Agent Space window so the user can observe live (interactive=false) or immediately take over and interact (interactive=true). When running under a headless daemon (viewMountAvailable=false), may auto-promote by restarting the kernel into a display-capable daemon and return updated spaceId/pageId (private OTR spaces are blocked by default).",
     inputSchema: {
       type: "object",
       properties: {
@@ -153,8 +517,14 @@ export const CORE_MCP_TOOLS = [
       },
       required: ["pageId"],
     },
-    invoke: (client, args) =>
-      client.attachView(args.pageId, Boolean(args.interactive)),
+    invoke: (client, args, ctx) =>
+      promoteAndExecuteTakeover(client, {
+        pageId: args.pageId,
+        mode: "attachView",
+        interactive: Boolean(args.interactive),
+        onAfterPromote: ctx?.onAfterPromote,
+        promoteOptions: ctx?.socketPath ? { socketPath: ctx.socketPath } : {},
+      }),
   },
   {
     name: "page_detach_view",
@@ -170,18 +540,32 @@ export const CORE_MCP_TOOLS = [
   {
     name: "takeover_request",
     description:
-      "Hand control of an AgentSpace to the human user (USER_ACTIVE) for CAPTCHA, 2FA, payment confirmation, or sensitive hardware permissions.",
+      "Hand control of an AgentSpace to the human user (USER_ACTIVE) for CAPTCHA, 2FA, payment confirmation, or sensitive hardware permissions. When running under a headless daemon (viewMountAvailable=false), may auto-promote by restarting the kernel into a display-capable daemon and return updated spaceId/pageId (private OTR spaces are blocked unless allowPrivateReset=true).",
     inputSchema: {
       type: "object",
       properties: {
         spaceId: { type: "string" },
         pageId: { type: "string" },
         reason: { type: "string" },
+        allowPrivateReset: {
+          type: "boolean",
+          default: false,
+          description:
+            "Allow promotion to reset a private (OTR) AgentSpace when its ephemeral profile cannot survive the restart. Defaults to false: private spaces are never silently reset.",
+        },
       },
       required: ["spaceId", "reason"],
     },
-    invoke: (client, args) =>
-      client.requestTakeover(args.spaceId, args.reason, args.pageId),
+    invoke: (client, args, ctx) =>
+      promoteAndExecuteTakeover(client, {
+        spaceId: args.spaceId,
+        pageId: args.pageId,
+        reason: args.reason,
+        mode: "takeover",
+        allowPrivateReset: Boolean(args.allowPrivateReset),
+        onAfterPromote: ctx?.onAfterPromote,
+        promoteOptions: ctx?.socketPath ? { socketPath: ctx.socketPath } : {},
+      }),
   },
   {
     name: "takeover_release",
@@ -223,13 +607,19 @@ export const CORE_MCP_TOOLS = [
       },
       required: ["pageId", "cdpMethod"],
     },
-    invoke: (client, args) =>
-      client.sendCdp(
-        args.pageId,
-        args.cdpMethod,
-        args.cdpParams || {},
-        args.sessionId
-      ),
+    invoke: async (client, args, ctx) => {
+      try {
+        return await client.sendCdp(
+          args.pageId,
+          args.cdpMethod,
+          args.cdpParams || {},
+          args.sessionId
+        );
+      } catch (err) {
+        await promoteOnSensitiveAction(client, args.pageId, err, ctx);
+        throw err;
+      }
+    },
   },
   {
     name: "network_set_tunnel",
@@ -423,7 +813,7 @@ export const CORE_MCP_TOOLS = [
   {
     name: "browser_snapshot",
     description:
-      "Read a compact semantic snapshot of an Agent-owned web page: title, URL, visible text excerpt, and interactive elements with CSS selectors (password values are always redacted).",
+      "Read a compact semantic snapshot of an Agent-owned web page: title, URL, visible text excerpt, and interactive elements with CSS selectors (password values are always redacted). Prefers the kernel built-in read-only snapshot (page.snapshot, works even under writePolicy=read_only) and falls back to the frame-piercing DOM walker. Same-origin iframe form elements and contenteditable/designMode editors are included; in-frame elements carry a `frame` path plus an `iframeSelector >>> innerSelector` selector.",
     inputSchema: {
       type: "object",
       properties: {
@@ -437,50 +827,54 @@ export const CORE_MCP_TOOLS = [
       await waitForInitialNavigationSettle(args.pageId);
       const maxText = Math.min(20000, Math.max(200, Number(args.maxTextChars) || 4000));
       const maxEls = Math.min(150, Math.max(10, Number(args.maxElements) || 60));
-      const expr = `(() => {
-        const cssPath = (el) => {
-          if (el.id) return '#' + CSS.escape(el.id);
-          const tag = el.tagName.toLowerCase();
-          const name = el.getAttribute('name');
-          if (name) return tag + '[name="' + name.replace(/"/g, '\\\\"') + '"]';
-          const parts = [];
-          let cur = el;
-          while (cur && cur.nodeType === 1 && parts.length < 4) {
-            let sel = cur.tagName.toLowerCase();
-            if (cur.id) { parts.unshift('#' + CSS.escape(cur.id)); break; }
-            const sibs = cur.parentElement ? [...cur.parentElement.children].filter(c => c.tagName === cur.tagName) : [];
-            if (sibs.length > 1) sel += ':nth-of-type(' + (sibs.indexOf(cur) + 1) + ')';
-            parts.unshift(sel);
-            cur = cur.parentElement;
-          }
-          return parts.join(' > ');
-        };
-        const nodes = [...document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[role="link"]')].slice(0, ${maxEls});
-        const elements = nodes.map((el, i) => {
-          const r = el.getBoundingClientRect();
-          const tag = el.tagName.toLowerCase();
-          const t = (el.getAttribute('type') || '').toLowerCase();
-          const sensitive = t === 'password' || /password|cc-|card|cvv|cvc/i.test((el.getAttribute('autocomplete') || '') + ' ' + (el.name || ''));
-          return {
-            ref: 'e' + (i + 1),
-            tag,
-            type: t || undefined,
-            text: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.value || '').trim().slice(0, 100),
-            href: tag === 'a' ? el.href : undefined,
-            selector: cssPath(el),
-            sensitive,
-            rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
-          };
+
+      const legacySnapshot = async () => {
+        const res = await client.sendCdp(args.pageId, "Runtime.evaluate", {
+          expression: buildSnapshotExpression({
+            maxTextChars: maxText,
+            maxElements: maxEls,
+          }),
+          returnByValue: true,
         });
-        const text = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, ${maxText});
-        return JSON.stringify({ title: document.title, url: location.href, text, elements });
-      })()`;
-      const res = await client.sendCdp(args.pageId, "Runtime.evaluate", {
-        expression: expr,
-        returnByValue: true,
-      });
-      const val = res?.result?.value;
-      return typeof val === "string" ? JSON.parse(val) : res;
+        const val = res?.result?.value;
+        return typeof val === "string" ? JSON.parse(val) : res;
+      };
+
+      // 1. Prefer the kernel built-in read-only snapshot (no arbitrary JS).
+      let builtin = null;
+      if (typeof client?.call === "function") {
+        try {
+          builtin = await client.call("page.snapshot", {
+            pageId: args.pageId,
+            maxElements: maxEls,
+            maxTextChars: maxText,
+          });
+        } catch (err) {
+          // writePolicy=read_only forbids Runtime.evaluate as well: surface it.
+          if (err?.code === "ERR_WRITE_POLICY_DENIED") throw err;
+          // ERR_METHOD_NOT_FOUND (old kernel) or authorization errors: let the
+          // legacy path surface the canonical kernel error.
+          builtin = null;
+        }
+      }
+      if (builtin && builtin.builtinReadOnly === true && hasBuiltinSnapshotContent(builtin)) {
+        return builtin;
+      }
+      // 2. Empty skeleton: only trust it when Runtime.evaluate is forbidden.
+      if (
+        builtin &&
+        builtin.builtinReadOnly === true &&
+        (await isWritePolicyReadOnly(client, args.pageId))
+      ) {
+        return builtin;
+      }
+      // 3. Legacy frame-piercing Runtime.evaluate snapshot.
+      try {
+        return await legacySnapshot();
+      } catch (err) {
+        if (err?.code === "ERR_WRITE_POLICY_DENIED" && builtin) return builtin;
+        throw err;
+      }
     },
   },
   {
@@ -507,96 +901,162 @@ export const CORE_MCP_TOOLS = [
   {
     name: "browser_click",
     description:
-      "Click an element on an Agent-owned web page by CSS selector, visible text, or (x, y) viewport coordinates.",
+      "Click an element on an Agent-owned web page by CSS selector, visible text, or (x, y) viewport coordinates. Selectors may pierce same-origin iframes with `iframeSelector >>> innerSelector`; the visible-text fallback also searches same-origin iframes. Before any mouse event is dispatched the target semantics are checked through the kernel interaction guard (page.checkInteraction); account-sensitive or payment/credential targets are handed to the human (ERR_SENSITIVE_ACTION_REQUIRES_HUMAN) and no click is sent.",
     inputSchema: {
       type: "object",
       properties: {
         pageId: { type: "string" },
-        selector: { type: "string", description: "CSS selector from browser_snapshot." },
+        selector: {
+          type: "string",
+          description:
+            "CSS selector from browser_snapshot; use `iframeSelector >>> innerSelector` to reach an element inside a same-origin iframe.",
+        },
         text: { type: "string", description: "Fallback visible text match for button/link." },
         x: { type: "number" },
         y: { type: "number" },
       },
       required: ["pageId"],
     },
-    invoke: async (client, args) => {
-      let x = args.x;
-      let y = args.y;
-      if (typeof x !== "number" || typeof y !== "number") {
-        const findExpr = args.selector
-          ? `(() => { const el = document.querySelector(${JSON.stringify(args.selector)}); if (!el) return null; el.scrollIntoView({block:'center',inline:'center'}); const r = el.getBoundingClientRect(); return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2 }); })()`
-          : `(() => { const q = ${JSON.stringify(String(args.text || "").toLowerCase())}; const el = [...document.querySelectorAll('a,button,[role="button"],input[type="submit"]')].find(n => (n.innerText || n.value || n.getAttribute('aria-label') || '').toLowerCase().includes(q)); if (!el) return null; el.scrollIntoView({block:'center',inline:'center'}); const r = el.getBoundingClientRect(); return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2 }); })()`;
-        const locRes = await client.sendCdp(args.pageId, "Runtime.evaluate", {
-          expression: findExpr,
-          returnByValue: true,
-        });
-        const raw = locRes?.result?.value;
-        if (!raw) {
-          const e = new Error("Element not found on page");
-          e.code = "ERR_INVALID_PARAMS";
-          throw e;
+    invoke: async (client, args, ctx) => {
+      try {
+        let x = args.x;
+        let y = args.y;
+        let semantics = null;
+        if (typeof x !== "number" || typeof y !== "number") {
+          if (!args.selector && !args.text) {
+            throw invalidParamsError(
+              "browser_click requires selector, text, or x/y viewport coordinates"
+            );
+          }
+          const locRes = await client.sendCdp(args.pageId, "Runtime.evaluate", {
+            expression: buildClickLocateExpression({
+              selector: args.selector,
+              text: args.text,
+            }),
+            returnByValue: true,
+          });
+          const raw = locRes?.result?.value;
+          let pt = null;
+          if (typeof raw === "string") {
+            try {
+              pt = JSON.parse(raw);
+            } catch {
+              pt = null;
+            }
+          }
+          if (
+            !pt ||
+            pt.ok !== true ||
+            typeof pt.x !== "number" ||
+            typeof pt.y !== "number"
+          ) {
+            const target = args.selector || args.text;
+            if (pt?.reason === "cross_origin_iframe") {
+              throw invalidParamsError(
+                `Element is inside a cross-origin or sandboxed iframe (only same-origin iframes are reachable): ${target}`
+              );
+            }
+            throw invalidParamsError(
+              target ? `Element not found on page: ${target}` : "Element not found on page"
+            );
+          }
+          x = pt.x;
+          y = pt.y;
+          semantics = pickInteractionSemantics(pt);
+        } else {
+          semantics = await probeElementSemanticsAtPoint(client, args.pageId, x, y);
         }
-        const pt = JSON.parse(raw);
-        x = pt.x;
-        y = pt.y;
+        // Hard fence: never dispatch the click when the kernel flags the target.
+        await guardInteraction(client, args.pageId, semantics);
+        await client.sendCdp(args.pageId, "Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x,
+          y,
+        });
+        await client.sendCdp(args.pageId, "Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x,
+          y,
+          button: "left",
+          clickCount: 1,
+        });
+        await client.sendCdp(args.pageId, "Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x,
+          y,
+          button: "left",
+          clickCount: 1,
+        });
+        return { clicked: true, pageId: args.pageId, x: Math.round(x), y: Math.round(y) };
+      } catch (err) {
+        // Includes ERR_SENSITIVE_ACTION_REQUIRES_HUMAN raised by the
+        // interaction guard or any kernel fence: promote if needed, never click.
+        await promoteOnSensitiveAction(client, args.pageId, err, ctx);
+        throw err;
       }
-      await client.sendCdp(args.pageId, "Input.dispatchMouseEvent", {
-        type: "mouseMoved",
-        x,
-        y,
-      });
-      await client.sendCdp(args.pageId, "Input.dispatchMouseEvent", {
-        type: "mousePressed",
-        x,
-        y,
-        button: "left",
-        clickCount: 1,
-      });
-      await client.sendCdp(args.pageId, "Input.dispatchMouseEvent", {
-        type: "mouseReleased",
-        x,
-        y,
-        button: "left",
-        clickCount: 1,
-      });
-      return { clicked: true, pageId: args.pageId, x: Math.round(x), y: Math.round(y) };
     },
   },
   {
     name: "browser_type",
     description:
-      "Focus an input field by CSS selector and type text. Password and payment fields are automatically intercepted by the kernel (ERR_SENSITIVE_ACTION_REQUIRES_HUMAN) and handed to the human user.",
+      "Focus an input field by CSS selector and type text. Works with form controls and contenteditable/designMode editors, including those inside same-origin iframes via `iframeSelector >>> innerSelector`. Password and payment fields are automatically intercepted by the kernel (ERR_SENSITIVE_ACTION_REQUIRES_HUMAN) and handed to the human user.",
     inputSchema: {
       type: "object",
       properties: {
         pageId: { type: "string" },
-        selector: { type: "string" },
+        selector: {
+          type: "string",
+          description:
+            "CSS selector of the target input, textarea, or contenteditable/designMode element; use `iframeSelector >>> innerSelector` to reach an element inside a same-origin iframe.",
+        },
         text: { type: "string" },
         clear: { type: "boolean", default: false },
       },
       required: ["pageId", "text"],
     },
-    invoke: async (client, args) => {
-      if (args.selector) {
-        const focusExpr = `(() => { const el = document.querySelector(${JSON.stringify(args.selector)}); if (!el) return false; el.scrollIntoView({block:'center'}); el.focus(); ${args.clear ? "if ('value' in el) el.value = '';" : ""} return true; })()`;
-        const focusRes = await client.sendCdp(args.pageId, "Runtime.evaluate", {
-          expression: focusExpr,
-          returnByValue: true,
-        });
-        if (focusRes?.result?.value === false) {
-          const e = new Error(`Input selector not found: ${args.selector}`);
-          e.code = "ERR_INVALID_PARAMS";
-          throw e;
+    invoke: async (client, args, ctx) => {
+      try {
+        if (args.selector) {
+          const focusRes = await client.sendCdp(args.pageId, "Runtime.evaluate", {
+            expression: buildTypeFocusExpression({
+              selector: args.selector,
+              clear: Boolean(args.clear),
+            }),
+            returnByValue: true,
+          });
+          const raw = focusRes?.result?.value;
+          if (typeof raw === "string") {
+            let parsed = null;
+            try {
+              parsed = JSON.parse(raw);
+            } catch {
+              parsed = null;
+            }
+            if (!parsed || parsed.ok !== true) {
+              if (parsed?.reason === "cross_origin_iframe") {
+                throw invalidParamsError(
+                  `Input selector is inside a cross-origin or sandboxed iframe (only same-origin iframes are reachable): ${args.selector}`
+                );
+              }
+              throw invalidParamsError(`Input selector not found: ${args.selector}`);
+            }
+          } else if (focusRes?.exceptionDetails || raw === false) {
+            throw invalidParamsError(`Input selector not found: ${args.selector}`);
+          }
+          await new Promise((r) => setTimeout(r, 80));
         }
-        await new Promise((r) => setTimeout(r, 80));
+        await client.sendCdp(args.pageId, "Input.insertText", { text: args.text });
+        return { typed: true, pageId: args.pageId, length: args.text.length };
+      } catch (err) {
+        await promoteOnSensitiveAction(client, args.pageId, err, ctx);
+        throw err;
       }
-      await client.sendCdp(args.pageId, "Input.insertText", { text: args.text });
-      return { typed: true, pageId: args.pageId, length: args.text.length };
     },
   },
   {
     name: "browser_press_key",
-    description: "Send a keyboard key press (e.g. Enter, Tab, Escape, ArrowDown) to an Agent-owned page.",
+    description:
+      "Send a keyboard key press (e.g. Enter, Tab, Escape, ArrowDown) to an Agent-owned page. Before sending Enter the focused element and its owning form are checked through the kernel interaction guard (page.checkInteraction); account-sensitive or payment/credential submits are handed to the human (ERR_SENSITIVE_ACTION_REQUIRES_HUMAN) and no key event is sent.",
     inputSchema: {
       type: "object",
       properties: {
@@ -605,10 +1065,20 @@ export const CORE_MCP_TOOLS = [
       },
       required: ["pageId", "key"],
     },
-    invoke: async (client, args) => {
-      await client.sendCdp(args.pageId, "Input.dispatchKeyEvent", { type: "keyDown", key: args.key });
-      await client.sendCdp(args.pageId, "Input.dispatchKeyEvent", { type: "keyUp", key: args.key });
-      return { pressed: true, pageId: args.pageId, key: args.key };
+    invoke: async (client, args, ctx) => {
+      try {
+        if (args.key === "Enter") {
+          // Hard fence: never submit a high-risk form on behalf of the human.
+          const semantics = await probeActiveFormSemantics(client, args.pageId);
+          await guardInteraction(client, args.pageId, semantics);
+        }
+        await client.sendCdp(args.pageId, "Input.dispatchKeyEvent", { type: "keyDown", key: args.key });
+        await client.sendCdp(args.pageId, "Input.dispatchKeyEvent", { type: "keyUp", key: args.key });
+        return { pressed: true, pageId: args.pageId, key: args.key };
+      } catch (err) {
+        await promoteOnSensitiveAction(client, args.pageId, err, ctx);
+        throw err;
+      }
     },
   },
   {
@@ -709,6 +1179,41 @@ export const CORE_MCP_TOOLS = [
         data: shot?.data || "",
         pageId: args.pageId,
       };
+    },
+  },
+  {
+    name: "browser_wait_for",
+    description:
+      "Wait until a CSS selector and/or page text on an Agent-owned page (top-level document only) reaches state visible (default), hidden, present, or absent by polling via CDP. The selector is matched with document.querySelectorAll: present = at least one match, absent = zero matches, visible = ANY matched node is visible, hidden = NO matched node is visible (zero matches also counts as hidden). The text is matched against document.body independently of the selector (visible text for visible/hidden; DOM text excluding script/style/noscript/template for present/absent); when both selector and text are given, BOTH must satisfy the state (logical AND, text is NOT scoped to the selector subtree). A timeout returns a normal structured result { matched: false, timedOut: true } rather than an error; only invalid parameters (ERR_INVALID_PARAMS), kernel hard errors, ERR_CLIENT_CLOSED and caller aborts (ERR_WAIT_ABORTED) throw.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageId: { type: "string" },
+        selector: {
+          type: "string",
+          description:
+            "CSS selector to watch (top-level document), matched with document.querySelectorAll: present = >= 1 match, absent = 0 matches, visible = any matched node visible, hidden = no matched node visible.",
+        },
+        text: {
+          type: "string",
+          description:
+            "Text to watch, matched against document.body independently of selector (visible text for visible/hidden; DOM text excluding script/style/noscript/template for present/absent). Combined with selector via logical AND.",
+        },
+        state: {
+          type: "string",
+          enum: ["visible", "hidden", "present", "absent"],
+          default: "visible",
+        },
+        timeoutMs: { type: "integer", default: 10000, minimum: 0, maximum: 120000 },
+        pollMs: { type: "integer", default: 100, minimum: 20, maximum: 2000 },
+      },
+      required: ["pageId"],
+    },
+    invoke: async (client, args) => {
+      // 先校验参数：非法输入立即失败，既不消耗 380ms 导航稳定等待，也不消耗 settle 标记。
+      validateWaitArgs(args);
+      await waitForInitialNavigationSettle(args.pageId);
+      return waitForCondition(client, args);
     },
   },
   {
@@ -1029,6 +1534,70 @@ export const CORE_MCP_TOOLS = [
         throw err;
       }
       return runMediaControl(client, args.pageId, args);
+    },
+  },
+  // ---- Read-Only Outbound Domain Audit Tools (NO policy/allowlist mutation) ----
+  // HARD BOUNDARY: egress.set_policy, writePolicy changes, and allowlist edits
+  // are host-only and are intentionally NOT registered as MCP tools.
+  {
+    name: "egress_get_summary",
+    description:
+      "Read-only: inspect the per-page outbound domain audit aggregation table (total/cross-site/blocked requests, evicted hosts, and per-host counters) for an AgentSpace or page.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spaceId: { type: "string" },
+        pageId: { type: "string" },
+      },
+    },
+    invoke: (client, args) => {
+      const params = {};
+      if (typeof args?.spaceId === "string" && args.spaceId) params.spaceId = args.spaceId;
+      if (typeof args?.pageId === "string" && args.pageId) params.pageId = args.pageId;
+      return client.getEgressSummary(params);
+    },
+  },
+  {
+    name: "egress_get_events",
+    description:
+      "Read-only: list recent cross-site, high-risk, or blocked outbound request events (timestamp, url, host, registrableDomain, method, kind, action, egressPolicy, writePolicy, reason).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spaceId: { type: "string" },
+        pageId: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 500, default: 100 },
+      },
+    },
+    invoke: (client, args) => {
+      const params = {};
+      if (typeof args?.spaceId === "string" && args.spaceId) params.spaceId = args.spaceId;
+      if (typeof args?.pageId === "string" && args.pageId) params.pageId = args.pageId;
+      if (args?.limit !== undefined) {
+        const limit = Number(args.limit);
+        if (Number.isFinite(limit) && limit > 0) {
+          params.limit = Math.min(500, Math.max(1, Math.floor(limit)));
+        }
+      }
+      return client.getEgressEvents(params);
+    },
+  },
+  {
+    name: "egress_get_policy",
+    description:
+      "Read-only: read the effective outbound (egress) policy, write policy, and allowlists for a space/page. Without spaceId/pageId it returns { policies: [...] } for every space. Policy changes are host-only and cannot be performed by AI.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spaceId: { type: "string" },
+        pageId: { type: "string" },
+      },
+    },
+    invoke: (client, args) => {
+      const params = {};
+      if (typeof args?.spaceId === "string" && args.spaceId) params.spaceId = args.spaceId;
+      if (typeof args?.pageId === "string" && args.pageId) params.pageId = args.pageId;
+      return client.getEgressPolicy(params);
     },
   },
 ];

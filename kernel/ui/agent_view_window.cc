@@ -3,15 +3,25 @@
 #include <algorithm>
 #include <utility>
 
+#include "base/functional/bind.h"
 #include "base/strings/utf_string_conversions.h"
 #include "build/build_config.h"
 #include "chrome/browser/agent_kernel/ui/gador_native_ui_config.h"
 #include "chrome/browser/profiles/profile.h"
 #include "content/public/browser/web_contents.h"
+#include "third_party/skia/include/core/SkColor.h"
+#include "ui/base/ui_base_types.h"
 #include "ui/display/display.h"
 #include "ui/display/screen.h"
+#include "ui/gfx/geometry/insets.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/text_constants.h"
+#include "ui/views/background.h"
+#include "ui/views/controls/button/md_text_button.h"
+#include "ui/views/controls/label.h"
 #include "ui/views/controls/webview/webview.h"
+#include "ui/views/layout/box_layout.h"
+#include "ui/views/layout/box_layout_view.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_delegate.h"
 
@@ -70,11 +80,48 @@ std::unique_ptr<AgentViewWindow> AgentViewWindow::Create(
   self->delegate_->SetCanMinimize(true);
   self->delegate_->SetShowTitle(true);
 
-  // 使用非 OTR 原始 Profile 构造 WebView，避免 private（OTR）空间关闭时
+  // 使用纵向容器承载可选顶部登录横幅 + 主 WebView。
+  auto root = std::make_unique<views::BoxLayoutView>();
+  root->SetOrientation(views::BoxLayout::Orientation::kVertical);
+  root->SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kStretch);
+
+  auto banner = std::make_unique<views::BoxLayoutView>();
+  banner->SetOrientation(views::BoxLayout::Orientation::kHorizontal);
+  banner->SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kCenter);
+  banner->SetInsideBorderInsets(gfx::Insets::VH(8, 14));
+  banner->SetBetweenChildSpacing(12);
+  banner->SetBackground(
+      views::CreateSolidBackground(SkColorSetRGB(0x1E, 0x29, 0x3B)));
+  banner->SetVisible(false);
+
+  auto label = std::make_unique<views::Label>(
+      u"人工登录中 — Agent 已暂停读写与截图");
+  label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+  label->SetEnabledColor(SkColorSetRGB(0xF8, 0xFA, 0xFC));
+  views::Label* label_raw = banner->AddChildView(std::move(label));
+  banner->SetFlexForView(label_raw, 1);
+
+  auto complete_btn = std::make_unique<views::MdTextButton>(
+      base::BindRepeating(&AgentViewWindow::OnCompleteLoginButtonPressed,
+                          self->weak_factory_.GetWeakPtr()),
+      u"我已登录，交回 AI");
+  complete_btn->SetStyle(ui::ButtonStyle::kProminent);
+  views::MdTextButton* btn_raw = banner->AddChildView(std::move(complete_btn));
+
+  views::BoxLayoutView* banner_raw = root->AddChildView(std::move(banner));
+
+  // 使用非 OTR 原始 Profile 构造 WebView，避免 private/scoped（OTR）空间关闭时
   // DeleteSoon 延迟析构的 WebView 持有已销毁的 OTR Profile 悬空引用。
   auto web_view = std::make_unique<views::WebView>(profile->GetOriginalProfile());
-  self->web_view_ = web_view.get();
-  self->delegate_->SetContentsView(std::move(web_view));
+  views::WebView* web_view_raw = root->AddChildView(std::move(web_view));
+  root->SetFlexForView(web_view_raw, 1);
+
+  self->root_view_ = root.get();
+  self->login_banner_ = banner_raw;
+  self->login_label_ = label_raw;
+  self->complete_login_button_ = btn_raw;
+  self->web_view_ = web_view_raw;
+  self->delegate_->SetContentsView(std::move(root));
 
   views::Widget::InitParams params(
       views::Widget::InitParams::CLIENT_OWNS_WIDGET,
@@ -131,6 +178,11 @@ void AgentViewWindow::Detach() {
   }
   detached_ = true;
   Observe(nullptr);
+  on_complete_login_.Reset();
+  root_view_ = nullptr;
+  login_banner_ = nullptr;
+  login_label_ = nullptr;
+  complete_login_button_ = nullptr;
   if (web_view_) {
     // 解除 WebView 绑定并触发 NativeViewHostAura 分离，保留底层 WebContents 存活；
     // 随即清空 raw_ptr，避免后续 widget_.reset() 销毁子树后留下悬空指针。
@@ -149,6 +201,44 @@ void AgentViewWindow::ActivateAndFocus() {
   }
   if (web_view_) {
     web_view_->RequestFocus();
+  }
+}
+
+void AgentViewWindow::SetLoginBanner(const std::string& domain,
+                                     base::RepeatingClosure on_complete_login) {
+  if (detached_ || !login_banner_ || !login_label_) {
+    return;
+  }
+  on_complete_login_ = std::move(on_complete_login);
+  const std::string text = domain.empty()
+                               ? "人工登录中 — Agent 已暂停读写与截图"
+                               : ("请完成 " + domain +
+                                  " 登录 — Agent 已暂停读写与截图");
+  login_label_->SetText(base::UTF8ToUTF16(text));
+  login_banner_->SetVisible(true);
+  if (root_view_) {
+    root_view_->InvalidateLayout();
+  }
+}
+
+void AgentViewWindow::ClearLoginBanner() {
+  on_complete_login_.Reset();
+  if (detached_ || !login_banner_) {
+    return;
+  }
+  login_banner_->SetVisible(false);
+  if (root_view_) {
+    root_view_->InvalidateLayout();
+  }
+}
+
+void AgentViewWindow::OnCompleteLoginButtonPressed() {
+  if (detached_) {
+    return;
+  }
+  auto cb = on_complete_login_;
+  if (cb) {
+    cb.Run();
   }
 }
 

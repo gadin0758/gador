@@ -1,5 +1,6 @@
 #include "rpc_router.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cctype>
 #include <cerrno>
@@ -341,13 +342,30 @@ std::string MakeOkReply(int64_t id, const std::string& result_json) {
   return oss.str();
 }
 
-std::string SerializeSpace(const SpaceInfo& s) {
+std::string SerializeStringArray(const std::vector<std::string>& items);
+
+std::string SerializeSpace(const SpaceInfo& s,
+                           const std::string& auth_summary_json = "") {
   std::ostringstream oss;
   oss << "{\"spaceId\":" << EscapeJson(s.space_id)
       << ",\"name\":" << EscapeJson(s.name)
       << ",\"authMode\":" << EscapeJson(AuthModeToString(s.auth_mode))
       << ",\"controlState\":" << EscapeJson(ControlStateToString(s.control_state))
-      << "}";
+      << ",\"egressPolicy\":" << EscapeJson(EgressPolicyToString(s.egress_policy))
+      << ",\"writePolicy\":" << EscapeJson(WritePolicyToString(s.write_policy));
+  if (!s.identity.empty()) {
+    oss << ",\"identity\":" << EscapeJson(s.identity);
+  }
+  if (!s.inherit_domains.empty()) {
+    oss << ",\"inheritDomains\":" << SerializeStringArray(s.inherit_domains);
+  }
+  if (s.auth_mode == AuthMode::kScoped || s.auth_mode == AuthMode::kIdentity) {
+    oss << ",\"writeBack\":" << (s.write_back ? "true" : "false");
+  }
+  if (!auth_summary_json.empty()) {
+    oss << ",\"authSummary\":" << auth_summary_json;
+  }
+  oss << "}";
   return oss.str();
 }
 
@@ -377,6 +395,147 @@ std::string SerializeStringArray(const std::vector<std::string>& items) {
   }
   oss << "]";
   return oss.str();
+}
+
+// Faithful recursive JSON re-serialization (used for CDP payload policy
+// inspection so numeric/boolean/nested values survive the round trip).
+std::string SerializeJsonValue(const JsonValue& v) {
+  if (v.IsNull()) {
+    return "null";
+  }
+  if (v.IsBool()) {
+    return v.AsBool() ? "true" : "false";
+  }
+  if (v.IsNumber()) {
+    std::ostringstream oss;
+    oss << v.AsNumber();
+    return oss.str();
+  }
+  if (v.IsString()) {
+    return EscapeJson(v.AsString());
+  }
+  if (v.IsArray()) {
+    std::ostringstream oss;
+    oss << "[";
+    const JsonArray& arr = *v.AsArray();
+    for (size_t i = 0; i < arr.size(); ++i) {
+      if (i > 0) oss << ",";
+      oss << SerializeJsonValue(arr[i]);
+    }
+    oss << "]";
+    return oss.str();
+  }
+  if (v.IsObject()) {
+    std::ostringstream oss;
+    oss << "{";
+    bool first = true;
+    for (const auto& [key, value] : *v.AsObject()) {
+      if (!first) oss << ",";
+      first = false;
+      oss << EscapeJson(key) << ":" << SerializeJsonValue(value);
+    }
+    oss << "}";
+    return oss.str();
+  }
+  return "null";
+}
+
+// Cookie metadata ONLY — there is no `value` field anywhere in kernel state.
+std::string SerializeCookieMeta(const CookieMeta& c) {
+  std::ostringstream oss;
+  oss << "{\"name\":" << EscapeJson(c.name)
+      << ",\"domain\":" << EscapeJson(c.domain)
+      << ",\"httpOnly\":" << (c.http_only ? "true" : "false")
+      << ",\"secure\":" << (c.secure ? "true" : "false")
+      << ",\"persistent\":" << (c.is_persistent ? "true" : "false")
+      << ",\"expired\":" << (c.is_expired ? "true" : "false");
+  if (c.is_persistent && c.expires_at_ms > 0) {
+    oss << ",\"expiresAt\":" << c.expires_at_ms;
+  }
+  oss << "}";
+  return oss.str();
+}
+
+std::string SerializeDomainAuthStatus(const DomainAuthStatus& d) {
+  std::ostringstream oss;
+  oss << "{\"domain\":" << EscapeJson(d.domain)
+      << ",\"status\":" << EscapeJson(AuthStatusStateToString(d.status))
+      << ",\"source\":" << EscapeJson(d.source);
+  if (d.expires_at_ms.has_value()) {
+    oss << ",\"expiresAt\":" << *d.expires_at_ms;
+  }
+  oss << "}";
+  return oss.str();
+}
+
+// space.list authSummary: map of normalized domain -> status string.
+std::string SerializeAuthSummary(const std::vector<DomainAuthStatus>& results) {
+  std::ostringstream oss;
+  oss << "{";
+  for (size_t i = 0; i < results.size(); ++i) {
+    if (i > 0) oss << ",";
+    oss << EscapeJson(results[i].domain) << ":"
+        << EscapeJson(AuthStatusStateToString(results[i].status));
+  }
+  oss << "}";
+  return oss.str();
+}
+
+std::string JsonStringField(const JsonValue* obj,
+                           const std::string& key,
+                           const std::string& def = "") {
+  if (obj == nullptr) {
+    return def;
+  }
+  const JsonValue* v = obj->Get(key);
+  return (v != nullptr && v->IsString()) ? v->AsString() : def;
+}
+
+bool JsonBoolField(const JsonValue* obj, const std::string& key, bool def) {
+  if (obj == nullptr) {
+    return def;
+  }
+  const JsonValue* v = obj->Get(key);
+  return (v != nullptr && v->IsBool()) ? v->AsBool() : def;
+}
+
+double JsonNumberField(const JsonValue* obj, const std::string& key, double def) {
+  if (obj == nullptr) {
+    return def;
+  }
+  const JsonValue* v = obj->Get(key);
+  return (v != nullptr && v->IsNumber()) ? v->AsNumber(def) : def;
+}
+
+std::vector<AuthHintRule> ExtractAuthHints(const JsonValue* val) {
+  std::vector<AuthHintRule> out;
+  if (val == nullptr || !val->IsArray()) {
+    return out;
+  }
+  for (const JsonValue& item : *val->AsArray()) {
+    if (!item.IsObject()) {
+      continue;
+    }
+    AuthHintRule rule;
+    if (const auto* d = item.Get("domain"); d && d->IsString()) {
+      rule.domain = d->AsString();
+    }
+    rule.cookie_names = ExtractStringArray(item.Get("cookieNames"));
+    rule.cookie_prefixes = ExtractStringArray(item.Get("cookiePrefixes"));
+    rule.logged_out_cookie_names =
+        ExtractStringArray(item.Get("loggedOutCookieNames"));
+    if (const auto* h = item.Get("requireHttpOnly"); h && h->IsBool()) {
+      rule.require_http_only = h->AsBool();
+    }
+    if (const auto* s = item.Get("requireSecure"); s && s->IsBool()) {
+      rule.require_secure = s->AsBool();
+    }
+    if (rule.domain.empty()) {
+      continue;
+    }
+    out.push_back(std::move(rule));
+  }
+  return out;
 }
 
 std::string SerializePage(const PageInfo& p) {
@@ -428,6 +587,81 @@ std::string SerializePendingNav(const PendingNavigationApproval& r) {
   return oss.str();
 }
 
+std::string SerializeEgressPolicyInfo(const EffectiveSecurityPolicy& p) {
+  std::ostringstream oss;
+  oss << "{\"spaceId\":" << EscapeJson(p.space_id);
+  if (!p.page_id.empty()) {
+    oss << ",\"pageId\":" << EscapeJson(p.page_id);
+  }
+  oss << ",\"spaceEgressPolicy\":"
+      << EscapeJson(EgressPolicyToString(p.space_egress_policy))
+      << ",\"pageEgressPolicyOverride\":";
+  if (p.page_egress_policy_override.has_value()) {
+    oss << EscapeJson(EgressPolicyToString(*p.page_egress_policy_override));
+  } else {
+    oss << "null";
+  }
+  oss << ",\"egressPolicy\":"
+      << EscapeJson(EgressPolicyToString(p.effective_egress_policy))
+      << ",\"writePolicy\":" << EscapeJson(WritePolicyToString(p.write_policy))
+      << ",\"spaceAllowedDomains\":"
+      << SerializeStringArray(p.space_allowed_domains)
+      << ",\"pageAllowedDomains\":"
+      << SerializeStringArray(p.page_allowed_domains)
+      << ",\"globalAllowedDomains\":"
+      << SerializeStringArray(p.global_allowed_domains)
+      << ",\"allowedDomains\":"
+      << SerializeStringArray(p.effective_allowed_domains) << "}";
+  return oss.str();
+}
+
+std::string SerializeEgressPageSummary(const EgressPageSummary& s) {
+  std::ostringstream oss;
+  oss << "{\"spaceId\":" << EscapeJson(s.space_id)
+      << ",\"pageId\":" << EscapeJson(s.page_id)
+      << ",\"totalRequests\":" << s.total_requests
+      << ",\"crossSiteRequests\":" << s.cross_site_requests
+      << ",\"blockedRequests\":" << s.blocked_requests
+      << ",\"evictedHosts\":" << s.evicted_hosts << ",\"hosts\":[";
+  for (size_t i = 0; i < s.hosts.size(); ++i) {
+    if (i > 0) oss << ",";
+    const auto& h = s.hosts[i];
+    oss << "{\"host\":" << EscapeJson(h.host)
+        << ",\"registrableDomain\":" << EscapeJson(h.registrable_domain)
+        << ",\"crossSite\":" << (h.cross_site ? "true" : "false")
+        << ",\"totalRequests\":" << h.total_requests
+        << ",\"blockedRequests\":" << h.blocked_requests
+        << ",\"firstSeenMs\":" << h.first_seen_ms
+        << ",\"lastSeenMs\":" << h.last_seen_ms
+        << ",\"methods\":" << SerializeStringArray(h.methods)
+        << ",\"kinds\":" << SerializeStringArray(h.kinds) << "}";
+  }
+  oss << "]}";
+  return oss.str();
+}
+
+std::string SerializeEgressEvent(const EgressEventRecord& e) {
+  std::ostringstream oss;
+  oss << "{\"timestampMs\":" << e.timestamp_ms
+      << ",\"spaceId\":" << EscapeJson(e.space_id)
+      << ",\"pageId\":" << EscapeJson(e.page_id)
+      << ",\"url\":" << EscapeJson(e.url)
+      << ",\"host\":" << EscapeJson(e.host)
+      << ",\"registrableDomain\":" << EscapeJson(e.registrable_domain)
+      << ",\"method\":" << EscapeJson(e.method)
+      << ",\"kind\":" << EscapeJson(EgressRequestKindToString(e.kind))
+      << ",\"crossSite\":" << (e.cross_site ? "true" : "false")
+      << ",\"highRisk\":" << (e.high_risk ? "true" : "false")
+      << ",\"action\":" << EscapeJson(EgressActionToString(e.action))
+      << ",\"egressPolicy\":" << EscapeJson(EgressPolicyToString(e.policy))
+      << ",\"writePolicy\":" << EscapeJson(WritePolicyToString(e.write_policy))
+      << ",\"reason\":" << EscapeJson(e.reason) << "}";
+  return oss.str();
+}
+
+// Named identity profiles are unloaded after 5 minutes without an open space.
+constexpr int64_t kIdleIdentityUnloadTimeoutMs = 5 * 60 * 1000;
+
 std::string SerializeTunnel(const TunnelPolicy& t) {
   std::ostringstream oss;
   oss << "{\"scope\":" << EscapeJson(t.scope)
@@ -439,6 +673,23 @@ std::string SerializeTunnel(const TunnelPolicy& t) {
       << ",\"tunnelHealthy\":" << (t.tunnel_healthy ? "true" : "false")
       << "}";
   return oss.str();
+}
+
+// Extracts the numeric sequence of ids like "nav_12" so the newest pending
+// request wins (std::map orders "nav_10" before "nav_2" lexicographically).
+uint64_t NavRequestSequence(const std::string& request_id) {
+  const size_t pos = request_id.rfind('_');
+  if (pos == std::string::npos || pos + 1 >= request_id.size()) {
+    return 0;
+  }
+  uint64_t value = 0;
+  for (size_t i = pos + 1; i < request_id.size(); ++i) {
+    if (!std::isdigit(static_cast<unsigned char>(request_id[i]))) {
+      return 0;
+    }
+    value = value * 10 + static_cast<uint64_t>(request_id[i] - '0');
+  }
+  return value;
 }
 
 }  // namespace
@@ -457,9 +708,19 @@ RuntimeMode RpcRouter::runtime_mode() const {
 }
 
 void RpcRouter::SeedPersonalCookie(const std::string& name,
-                                   const std::string& value) {
+                                   const std::string& value,
+                                   const std::string& domain) {
   std::lock_guard<std::mutex> lock(mu_);
-  personal_cookies_[name] = value;
+  // The cookie plaintext `value` is intentionally DISCARDED: the kernel only
+  // keeps CookieMeta, which by design has no `value` field, so no RPC surface
+  // can ever return cookie plaintext.
+  (void)value;
+  CookieMeta meta;
+  meta.name = name;
+  meta.domain = NormalizeDomain(domain);
+  meta.http_only = true;
+  meta.secure = true;
+  state_.SeedPersonalCookieMeta(meta);
 }
 
 void RpcRouter::EmitEvent(const std::string& event_name,
@@ -634,12 +895,17 @@ std::string RpcRouter::HandleClientRequestJson(
 
   std::string pending_event_name;
   std::string pending_event_params;
+  // Additional events emitted after the primary pending event, in order.
+  std::vector<std::pair<std::string, std::string>> extra_events;
   std::string reply;
   const int64_t now_ms = NowMs();
 
   {
     std::lock_guard<std::mutex> lock(mu_);
     state_.SweepExpiredAgents(now_ms, true);
+    // Named identity profiles stay loaded while idle so reopening a space is
+    // instant; they are unloaded after the idle timeout (cookies persist).
+    state_.UnloadIdleIdentities(now_ms, kIdleIdentityUnloadTimeoutMs);
 
     std::string caller_agent_id;
     const bool is_latched_agent =
@@ -683,8 +949,16 @@ std::string RpcRouter::HandleClientRequestJson(
           << "\"independent-vpn-tunnel\",\"ipv6-optimization\",\"webmcp-ready\","
           << "\"windowless-daemon\",\"credential-payment-guard\","
           << "\"multi-agent-waiting-room\",\"exclusive-page-lease\","
-          << "\"persistent-ai-page-pool\",\"cross-domain-host-approval\"],"
+          << "\"persistent-ai-page-pool\",\"cross-domain-host-approval\","
+          << "\"global-allowed-domains\",\"takeover-approve-pending-navigation\","
+          << "\"egress-domain-audit-guard\",\"space-write-policy\","
+          << "\"account-sensitive-guard\",\"builtin-readonly-snapshot\","
+          << "\"named-identity-profile\",\"scoped-cookie-projection\","
+          << "\"cookie-auth-status\",\"request-login-handoff\"],"
           << "\"authModes\":[\"shared\",\"private\"],"
+          << "\"supportedAuthModes\":[\"shared\",\"private\",\"scoped\",\"identity\"],"
+          << "\"egressPolicies\":[\"audit\",\"enforce_exfil\",\"enforce_strict\"],"
+          << "\"writePolicies\":[\"read_only\",\"confirm\",\"full\"],"
           << "\"networkPolicies\":[\"strict_tunnel\",\"direct_only\",\"custom\"]}";
       reply = MakeOkReply(id, oss.str());
     } else if (method == "agent.register") {
@@ -890,13 +1164,20 @@ std::string RpcRouter::HandleClientRequestJson(
         std::string decision =
             params.Get("decision") ? params.Get("decision")->AsString("allow_once")
                                    : "allow_once";
+        const bool persist_global =
+            params.Get("persistGlobal")
+                ? params.Get("persistGlobal")->AsBool(false)
+                : false;
         PendingNavigationApproval resolved;
-        auto st = state_.ResolveNavigationApproval(req_id, decision, &resolved);
+        auto st = state_.ResolveNavigationApproval(req_id, decision, &resolved,
+                                                   persist_global);
         if (!st.ok) {
           reply = MakeErrorReply(id, st.error_code, st.message);
         } else {
           reply = MakeOkReply(
               id, "{\"resolved\":true,\"decision\":" + EscapeJson(decision) +
+                      ",\"persistGlobal\":" +
+                      (persist_global ? "true" : "false") +
                       ",\"request\":" + SerializePendingNav(resolved) + "}");
           pending_event_name = "navigation.approvalResolved";
           pending_event_params =
@@ -905,49 +1186,325 @@ std::string RpcRouter::HandleClientRequestJson(
               ",\"pageId\":" + EscapeJson(resolved.page_id) + "}";
         }
       }
+    } else if (method == "navigation.getAllowedDomains") {
+      if (!is_host) {
+        reply = MakeErrorReply(
+            id, "ERR_HOST_ONLY_METHOD",
+            "navigation.getAllowedDomains is restricted to the host");
+      } else {
+        reply = MakeOkReply(
+            id, "{\"domains\":" +
+                    SerializeStringArray(state_.GetGlobalAllowedDomains()) +
+                    "}");
+      }
+    } else if (method == "navigation.addAllowedDomain") {
+      if (!is_host) {
+        reply = MakeErrorReply(
+            id, "ERR_HOST_ONLY_METHOD",
+            "navigation.addAllowedDomain is restricted to the host (AI agents cannot widen their own domain scope)");
+      } else {
+        const JsonValue* domain_val = params.Get("domain");
+        if (!domain_val || !domain_val->IsString() ||
+            domain_val->AsString().empty()) {
+          reply = MakeErrorReply(id, "ERR_INVALID_PARAMS",
+                                 "domain is required");
+        } else {
+          std::string normalized;
+          bool was_added = false;
+          auto st = state_.AddGlobalAllowedDomain(domain_val->AsString(),
+                                                  &normalized, &was_added);
+          if (!st.ok) {
+            reply = MakeErrorReply(id, st.error_code, st.message);
+          } else {
+            reply = MakeOkReply(
+                id, "{\"added\":" +
+                        std::string(was_added ? "true" : "false") +
+                        ",\"domain\":" + EscapeJson(normalized) +
+                        ",\"domains\":" +
+                        SerializeStringArray(state_.GetGlobalAllowedDomains()) +
+                        "}");
+          }
+        }
+      }
+    } else if (method == "navigation.removeAllowedDomain") {
+      if (!is_host) {
+        reply = MakeErrorReply(
+            id, "ERR_HOST_ONLY_METHOD",
+            "navigation.removeAllowedDomain is restricted to the host");
+      } else {
+        const JsonValue* domain_val = params.Get("domain");
+        if (!domain_val || !domain_val->IsString() ||
+            domain_val->AsString().empty()) {
+          reply = MakeErrorReply(id, "ERR_INVALID_PARAMS",
+                                 "domain is required");
+        } else {
+          bool removed = false;
+          auto st = state_.RemoveGlobalAllowedDomain(domain_val->AsString(),
+                                                     &removed);
+          if (!st.ok) {
+            reply = MakeErrorReply(id, st.error_code, st.message);
+          } else {
+            reply = MakeOkReply(
+                id, "{\"domains\":" +
+                        SerializeStringArray(state_.GetGlobalAllowedDomains()) +
+                        ",\"removed\":" + (removed ? "true" : "false") + "}");
+          }
+        }
+      }
+    } else if (method == "navigation.setAllowedDomains") {
+      if (!is_host) {
+        reply = MakeErrorReply(
+            id, "ERR_HOST_ONLY_METHOD",
+            "navigation.setAllowedDomains is restricted to the host");
+      } else {
+        const JsonValue* domains_val = params.Get("domains");
+        if (!domains_val || !domains_val->IsArray()) {
+          reply = MakeErrorReply(id, "ERR_INVALID_PARAMS",
+                                 "domains must be an array of strings");
+        } else {
+          auto st =
+              state_.SetGlobalAllowedDomains(ExtractStringArray(domains_val));
+          if (!st.ok) {
+            reply = MakeErrorReply(id, st.error_code, st.message);
+          } else {
+            reply = MakeOkReply(
+                id, "{\"domains\":" +
+                        SerializeStringArray(state_.GetGlobalAllowedDomains()) +
+                        "}");
+          }
+        }
+      }
     } else if (method == "space.create") {
       const auto* am = params.Get("authMode");
-      if (!am || !am->IsString()) {
-        reply = MakeErrorReply(id, "ERR_INVALID_PARAMS",
-                               "authMode must be shared or private");
+      const bool has_auth_mode = am != nullptr && am->IsString();
+      const std::string identity =
+          (params.Get("identity") && params.Get("identity")->IsString())
+              ? params.Get("identity")->AsString()
+              : "";
+      if (!has_auth_mode && identity.empty()) {
+        reply = MakeErrorReply(
+            id, "ERR_INVALID_PARAMS",
+            "authMode must be shared, private, scoped, or identity");
       } else {
-        const std::string am_str = am->AsString();
-        if (am_str != "shared" && am_str != "private") {
-          reply = MakeErrorReply(id, "ERR_INVALID_PARAMS",
-                                 "authMode must be shared or private");
-        } else {
-          AuthMode mode =
-              (am_str == "private") ? AuthMode::kPrivate : AuthMode::kShared;
-          std::string name =
-              params.Get("name") ? params.Get("name")->AsString() : "";
-          Viewport vp;
-          if (const auto* v = params.Get("viewport"); v && v->IsObject()) {
-            vp.width = static_cast<int>(v->Get("width") ? v->Get("width")->AsInt(1280) : 1280);
-            vp.height = static_cast<int>(v->Get("height") ? v->Get("height")->AsInt(800) : 800);
+        CreateSpaceOptions opts;
+        bool mode_valid = true;
+        std::string am_str;
+        if (has_auth_mode) {
+          am_str = am->AsString();
+          if (am_str == "shared") {
+            opts.auth_mode = AuthMode::kShared;
+          } else if (am_str == "private") {
+            opts.auth_mode = AuthMode::kPrivate;
+          } else if (am_str == "scoped") {
+            opts.auth_mode = AuthMode::kScoped;
+          } else if (am_str == "identity") {
+            opts.auth_mode = AuthMode::kIdentity;
+          } else {
+            mode_valid = false;
           }
-          std::string sid = state_.CreateSpace(name, mode, vp);
-          auto info = state_.GetSpace(sid);
-          reply = MakeOkReply(id, SerializeSpace(*info));
+        } else {
+          // authMode omitted + identity present -> named identity profile.
+          opts.auth_mode = AuthMode::kIdentity;
+        }
+
+        // An explicitly provided authMode other than "identity" must NEVER be
+        // silently overridden by a named identity (matches mock-kernel-server).
+        if (!mode_valid) {
+          reply = MakeErrorReply(
+              id, "ERR_INVALID_PARAMS",
+              "authMode must be shared, private, scoped, or identity");
+        } else if (has_auth_mode && !identity.empty() && am_str != "identity") {
+          reply = MakeErrorReply(
+              id, "ERR_INVALID_PARAMS",
+              "identity requires authMode=identity (or omit authMode)");
+        } else {
+          opts.name =
+              params.Get("name") ? params.Get("name")->AsString() : "";
+          opts.identity = identity;
+          opts.inherit_domains = ExtractStringArray(params.Get("inheritDomains"));
+          opts.write_back = params.Get("writeBack")
+                                ? params.Get("writeBack")->AsBool(false)
+                                : false;
+          if (const auto* v = params.Get("viewport"); v && v->IsObject()) {
+            opts.default_viewport.width = static_cast<int>(
+                v->Get("width") ? v->Get("width")->AsInt(1280) : 1280);
+            opts.default_viewport.height = static_cast<int>(
+                v->Get("height") ? v->Get("height")->AsInt(800) : 800);
+          }
+          SpaceInfo info;
+          auto st = state_.CreateSpaceWithOptions(opts, &info);
+          if (!st.ok) {
+            reply = MakeErrorReply(id, st.error_code, st.message);
+          } else {
+            reply = MakeOkReply(id, SerializeSpace(info));
+          }
         }
       }
     } else if (method == "space.list") {
+      const auto domains = ExtractStringArray(params.Get("domains"));
+      const auto auth_hints = ExtractAuthHints(params.Get("authHints"));
       std::ostringstream oss;
       oss << "{\"spaces\":[";
       auto spaces = state_.ListSpaces();
       for (size_t i = 0; i < spaces.size(); ++i) {
         if (i > 0) oss << ",";
-        oss << SerializeSpace(spaces[i]);
+        std::string auth_summary;
+        if (!domains.empty()) {
+          std::vector<DomainAuthStatus> results;
+          if (state_.EvaluateSpaceAuthStatus(spaces[i].space_id, domains,
+                                            auth_hints, &results)
+                  .ok) {
+            auth_summary = SerializeAuthSummary(results);
+          }
+        }
+        oss << SerializeSpace(spaces[i], auth_summary);
       }
       oss << "]}";
       reply = MakeOkReply(id, oss.str());
-    } else if (method == "space.close") {
-      std::string sid =
+    } else if (method == "space.authStatus") {
+      const std::string sid =
           params.Get("spaceId") ? params.Get("spaceId")->AsString() : "";
-      auto st = state_.CloseSpace(sid);
+      const JsonValue* domains_val = params.Get("domains");
+      if (domains_val == nullptr || !domains_val->IsArray()) {
+        reply = MakeErrorReply(id, "ERR_INVALID_PARAMS",
+                               "domains must be an array of strings");
+      } else {
+        const auto domains = ExtractStringArray(domains_val);
+        if (domains.empty()) {
+          reply = MakeErrorReply(id, "ERR_INVALID_PARAMS",
+                                 "domains must be a non-empty array of strings");
+        } else {
+          const auto auth_hints = ExtractAuthHints(params.Get("authHints"));
+          std::vector<DomainAuthStatus> results;
+          auto st = state_.EvaluateSpaceAuthStatus(sid, domains, auth_hints,
+                                                   &results);
+          if (!st.ok) {
+            reply = MakeErrorReply(id, st.error_code, st.message);
+          } else {
+            // Cookie metadata only: no cookie plaintext is ever serialized.
+            std::ostringstream oss;
+            oss << "{\"spaceId\":" << EscapeJson(sid) << ",\"domains\":[";
+            for (size_t i = 0; i < results.size(); ++i) {
+              if (i > 0) oss << ",";
+              oss << SerializeDomainAuthStatus(results[i]);
+            }
+            oss << "]}";
+            reply = MakeOkReply(id, oss.str());
+          }
+        }
+      }
+    } else if (method == "space.requestLogin") {
+      const std::string sid =
+          params.Get("spaceId") ? params.Get("spaceId")->AsString() : "";
+      const std::string domain =
+          params.Get("domain") ? params.Get("domain")->AsString() : "";
+      const std::string login_url =
+          (params.Get("loginUrl") && params.Get("loginUrl")->IsString())
+              ? params.Get("loginUrl")->AsString()
+              : "";
+      const auto auth_hints = ExtractAuthHints(params.Get("authHints"));
+      // Guard the double -> int64_t cast: NaN / +-inf / huge values would be
+      // undefined behavior, so clamp in double space first.
+      const double raw_stable_ms =
+          params.Get("stableMs") ? params.Get("stableMs")->AsNumber(1500.0)
+                                 : 1500.0;
+      const int64_t stable_ms = static_cast<int64_t>(std::clamp(
+          std::isfinite(raw_stable_ms) ? raw_stable_ms : 1500.0, 0.0,
+          static_cast<double>(kMaxLoginStableMs)));
+
+      PageInfo page;
+      std::string effective_url;
+      auto st = state_.RequestLogin(sid, domain, login_url, auth_hints,
+                                    stable_ms, &page, &effective_url);
       if (!st.ok) {
         reply = MakeErrorReply(id, st.error_code, st.message);
       } else {
-        private_cookies_.erase(sid);
+        std::ostringstream oss;
+        oss << "{\"ok\":true,\"spaceId\":" << EscapeJson(sid)
+            << ",\"pageId\":" << EscapeJson(page.page_id)
+            << ",\"domain\":" << EscapeJson(NormalizeDomain(domain))
+            << ",\"loginUrl\":" << EscapeJson(effective_url)
+            << ",\"controlState\":\"USER_ACTIVE\""
+            << ",\"viewMounted\":" << (page.view_mounted ? "true" : "false")
+            << "}";
+        reply = MakeOkReply(id, oss.str());
+        extra_events.emplace_back(
+            "page.created",
+            "{\"pageId\":" + EscapeJson(page.page_id) +
+                ",\"spaceId\":" + EscapeJson(page.space_id) +
+                ",\"url\":" + EscapeJson(page.url) +
+                ",\"capturedFromPopup\":false}");
+        extra_events.emplace_back(
+            "takeover.changed",
+            "{\"spaceId\":" + EscapeJson(sid) +
+                ",\"pageId\":" + EscapeJson(page.page_id) +
+                ",\"reason\":\"request_login\",\"controlState\":\"USER_ACTIVE\"}");
+      }
+    } else if (method == "space.completeLogin") {
+      // Security invariant: an AI agent must NEVER be able to hand a human
+      // takeover back by itself (USER_ACTIVE bypass).
+      if (!is_host_or_legacy) {
+        reply = MakeErrorReply(
+            id, "ERR_HOST_ONLY_METHOD",
+            "space.completeLogin is restricted to the host (AI agents cannot release a human takeover)");
+      } else {
+        const std::string sid =
+            params.Get("spaceId") ? params.Get("spaceId")->AsString() : "";
+        const std::string trigger =
+            (params.Get("trigger") && params.Get("trigger")->IsString() &&
+             !params.Get("trigger")->AsString().empty())
+                ? params.Get("trigger")->AsString()
+                : "manual";
+        auto space = state_.GetSpace(sid);
+        if (!space.has_value()) {
+          reply = MakeErrorReply(id, "ERR_SPACE_NOT_FOUND", "Space not found");
+        } else {
+          LoginSession completed;
+          auto st = state_.CompleteLogin(sid, trigger, &completed);
+          if (st.ok) {
+            reply = MakeOkReply(
+                id, "{\"ok\":true,\"spaceId\":" + EscapeJson(sid) +
+                        ",\"controlState\":\"AGENT_RUNNING\",\"trigger\":" +
+                        EscapeJson(trigger) + "}");
+            extra_events.emplace_back(
+                "takeover.changed",
+                "{\"spaceId\":" + EscapeJson(sid) +
+                    ",\"pageId\":" + EscapeJson(completed.page_id) +
+                    ",\"reason\":" + EscapeJson(trigger) +
+                    ",\"controlState\":\"AGENT_RUNNING\"}");
+            extra_events.emplace_back(
+                "space.loginCompleted",
+                "{\"spaceId\":" + EscapeJson(sid) +
+                    ",\"pageId\":" + EscapeJson(completed.page_id) +
+                    ",\"domain\":" + EscapeJson(completed.domain) +
+                    ",\"trigger\":" + EscapeJson(trigger) +
+                    ",\"controlState\":\"AGENT_RUNNING\"}");
+          } else if (st.error_code == "ERR_NO_ACTIVE_LOGIN" &&
+                     space->control_state == ControlState::kUserActive) {
+            // A human takeover that did NOT originate from a login handoff
+            // must never be released through space.completeLogin: only
+            // takeover.release may end it.
+            reply = MakeErrorReply(
+                id, "ERR_NO_ACTIVE_LOGIN",
+                "No active login session; refusing to release a non-login USER_ACTIVE takeover (use takeover.release)");
+          } else if (st.error_code == "ERR_NO_ACTIVE_LOGIN") {
+            // Nothing to hand back: idempotent success, no spurious events.
+            reply = MakeOkReply(
+                id, "{\"ok\":true,\"spaceId\":" + EscapeJson(sid) +
+                        ",\"controlState\":\"AGENT_RUNNING\",\"trigger\":" +
+                        EscapeJson(trigger) + "}");
+          } else {
+            reply = MakeErrorReply(id, st.error_code, st.message);
+          }
+        }
+      }
+    } else if (method == "space.close") {
+      std::string sid =
+          params.Get("spaceId") ? params.Get("spaceId")->AsString() : "";
+      auto st = state_.CloseSpace(sid, nullptr, now_ms);
+      if (!st.ok) {
+        reply = MakeErrorReply(id, st.error_code, st.message);
+      } else {
         reply = MakeOkReply(id, "{\"closed\":true}");
       }
     } else if (method == "page.open") {
@@ -1040,20 +1597,110 @@ std::string RpcRouter::HandleClientRequestJson(
       if (const auto* p = params.Get("pageId"); p && p->IsString() && !p->AsString().empty()) {
         pid = p->AsString();
       }
-      auto st = state_.RequestTakeover(sid, pid);
-      if (!st.ok) {
-        reply = MakeErrorReply(id, st.error_code, st.message);
+      const bool approve_pending =
+          params.Get("approvePendingNavigation")
+              ? params.Get("approvePendingNavigation")->AsBool(false)
+              : false;
+      const std::string req_id =
+          params.Get("requestId") ? params.Get("requestId")->AsString() : "";
+
+      // Strict host gate: only a genuine host connection may approve a pending
+      // cross-domain navigation while taking over. A rejected caller must not
+      // change control_state and must not resolve any pending request.
+      if (approve_pending && !is_host) {
+        reply = MakeErrorReply(
+            id, "ERR_HOST_ONLY_METHOD",
+            "takeover.request with approvePendingNavigation is restricted to "
+            "the host (AI agents cannot approve their own cross-domain "
+            "navigation)");
       } else {
-        bool mounted = false;
-        if (pid.has_value()) {
-          if (auto pinfo = state_.GetPage(*pid); pinfo.has_value()) {
-            mounted = pinfo->view_mounted;
+        // When an explicit requestId is provided, verify it belongs to the
+        // target space (and target page, if specified) before mutating state.
+        bool request_scope_ok = true;
+        if (approve_pending && !req_id.empty()) {
+          for (const auto& req : state_.ListPendingNavigations()) {
+            if (req.request_id == req_id) {
+              if (pid.has_value() && !pid->empty() && req.page_id != *pid) {
+                request_scope_ok = false;
+              } else {
+                auto owner = state_.GetPage(req.page_id);
+                if (!owner.has_value() || owner->space_id != sid) {
+                  request_scope_ok = false;
+                }
+              }
+              break;
+            }
           }
         }
-        reply = MakeOkReply(
-            id, "{\"spaceId\":" + EscapeJson(sid) +
-                    ",\"controlState\":\"USER_ACTIVE\",\"viewMounted\":" +
-                    (mounted ? "true" : "false") + "}");
+        if (!request_scope_ok) {
+          reply = MakeErrorReply(
+              id, "ERR_TARGET_OUT_OF_SCOPE",
+              "requestId does not belong to the target space/page");
+        } else {
+        auto st = state_.RequestTakeover(sid, pid);
+        if (!st.ok) {
+          reply = MakeErrorReply(id, st.error_code, st.message);
+        } else {
+          std::vector<std::string> resolved_ids;
+          if (approve_pending) {
+            std::string target_rid = req_id;
+            if (target_rid.empty()) {
+              // Latest pending request on the target page, else on the space.
+              bool have_best = false;
+              int64_t best_ms = 0;
+              uint64_t best_seq = 0;
+              for (const auto& req : state_.ListPendingNavigations()) {
+                if (pid.has_value() && !pid->empty()) {
+                  if (req.page_id != *pid) {
+                    continue;
+                  }
+                } else {
+                  auto owner = state_.GetPage(req.page_id);
+                  if (!owner.has_value() || owner->space_id != sid) {
+                    continue;
+                  }
+                }
+                const uint64_t seq = NavRequestSequence(req.request_id);
+                if (!have_best || req.created_at_ms > best_ms ||
+                    (req.created_at_ms == best_ms && seq > best_seq)) {
+                  have_best = true;
+                  best_ms = req.created_at_ms;
+                  best_seq = seq;
+                  target_rid = req.request_id;
+                }
+              }
+            }
+            if (!target_rid.empty()) {
+              PendingNavigationApproval resolved;
+              auto rs = state_.ResolveNavigationApproval(target_rid,
+                                                         "allow_once",
+                                                         &resolved);
+              if (rs.ok) {
+                resolved_ids.push_back(resolved.request_id);
+                extra_events.emplace_back(
+                    "navigation.approvalResolved",
+                    "{\"requestId\":" + EscapeJson(resolved.request_id) +
+                        ",\"decision\":\"allow_once\",\"pageId\":" +
+                        EscapeJson(resolved.page_id) + "}");
+              }
+            }
+          }
+          bool mounted = false;
+          if (pid.has_value()) {
+            if (auto pinfo = state_.GetPage(*pid); pinfo.has_value()) {
+              mounted = pinfo->view_mounted;
+            }
+          }
+          reply = MakeOkReply(
+              id, "{\"spaceId\":" + EscapeJson(sid) +
+                      ",\"controlState\":\"USER_ACTIVE\",\"viewMounted\":" +
+                      (mounted ? "true" : "false") +
+                      ",\"approvedNavigationCount\":" +
+                      std::to_string(resolved_ids.size()) +
+                      ",\"resolvedRequestIds\":" +
+                      SerializeStringArray(resolved_ids) + "}");
+        }
+        }
       }
     } else if (method == "takeover.release") {
       std::string sid =
@@ -1088,37 +1735,67 @@ std::string RpcRouter::HandleClientRequestJson(
           params.Get("pageId") ? params.Get("pageId")->AsString() : "";
       std::string cdp_method =
           params.Get("cdpMethod") ? params.Get("cdpMethod")->AsString() : "";
-      auto st = state_.AuthorizeAgentPageAccess(pid, caller_agent_id, is_host);
+      const bool host_simulated_method =
+          cdp_method == "Network.setCookie" ||
+          cdp_method == "Network.deleteCookies" ||
+          cdp_method == "Network.clearBrowserCookies" ||
+          cdp_method == "Page.navigate";
+      // Host-only simulation (daemon regression harness): a `fromHost: true`
+      // caller may simulate the human browser acting inside a USER_ACTIVE space
+      // (e.g. typing a password and receiving a session cookie). AI agents stay
+      // strictly blocked by ERR_HUMAN_IN_CONTROL.
+      const bool host_simulation = is_host && host_simulated_method;
+      auto st = host_simulation
+                    ? state_.AuthorizeHostPageSimulation(pid)
+                    : state_.AuthorizeAgentPageAccess(pid, caller_agent_id,
+                                                      is_host);
       if (!st.ok) {
         reply = MakeErrorReply(id, st.error_code, st.message);
       } else {
         auto page = state_.GetPage(pid);
         auto space = state_.GetSpace(page->space_id);
-        std::string cdp_params_raw = "{}";
-        if (const auto* cp = params.Get("cdpParams"); cp && cp->IsObject()) {
-          std::ostringstream coss;
-          coss << "{";
-          bool first = true;
-          for (const auto& [k, v] : *cp->AsObject()) {
-            if (!first) coss << ",";
-            first = false;
-            coss << EscapeJson(k) << ":";
-            if (v.IsString()) {
-              coss << EscapeJson(v.AsString());
-            } else if (v.IsBool()) {
-              coss << (v.AsBool() ? "true" : "false");
-            } else {
-              coss << "\"\"";
-            }
+        const JsonValue* cp = params.Get("cdpParams");
+        const std::string cdp_params_raw =
+            (cp != nullptr && cp->IsObject()) ? SerializeJsonValue(*cp) : "{}";
+
+        auto maybe_auto_complete_login = [&](const std::string& space_id) {
+          bool completed = false;
+          LoginSession session;
+          if (!state_.GetActiveLoginSession(space_id).has_value()) {
+            return false;
           }
-          coss << "}";
-          cdp_params_raw = coss.str();
-        }
+          if (!state_.EvaluateLoginAutoComplete(space_id, now_ms, &completed,
+                                                &session)
+                   .ok ||
+              !completed) {
+            return false;
+          }
+          extra_events.emplace_back(
+              "takeover.changed",
+              "{\"spaceId\":" + EscapeJson(space_id) +
+                  ",\"pageId\":" + EscapeJson(session.page_id) +
+                  ",\"reason\":\"login_auto_complete\""
+                  ",\"controlState\":\"AGENT_RUNNING\"}");
+          extra_events.emplace_back(
+              "space.loginCompleted",
+              "{\"spaceId\":" + EscapeJson(space_id) +
+                  ",\"pageId\":" + EscapeJson(session.page_id) +
+                  ",\"domain\":" + EscapeJson(session.domain) +
+                  ",\"trigger\":\"auto\",\"controlState\":\"AGENT_RUNNING\"}");
+          return true;
+        };
+
         auto sec = CheckCdpPolicy(cdp_method, cdp_params_raw, page->url, false);
+        if (sec.Allowed() && space.has_value()) {
+          sec = CheckWritePolicyForCdp(space->write_policy, cdp_method,
+                                       cdp_params_raw);
+        }
         if (sec.verdict == SecurityVerdict::kDenyDomain) {
           reply = MakeErrorReply(id, "ERR_DOMAIN_DENIED", sec.message);
+        } else if (sec.verdict == SecurityVerdict::kDenyWritePolicy) {
+          reply = MakeErrorReply(id, "ERR_WRITE_POLICY_DENIED", sec.message);
         } else if (sec.verdict == SecurityVerdict::kRequireHumanTakeover) {
-          auto tk_st = state_.RequestTakeover(page->space_id, pid);
+          auto tk_st = state_.EnforceSecurityTakeover(page->space_id, pid);
           if (tk_st.ok) {
             pending_event_name = "takeover.changed";
             pending_event_params =
@@ -1145,23 +1822,98 @@ std::string RpcRouter::HandleClientRequestJson(
             pending_event_params = SerializePendingNav(nav_req);
             reply = MakeErrorReply(id, nav_st.error_code, nav_st.message);
           } else if (cdp_method == "Network.getCookies") {
-            const auto& jar = (space->auth_mode == AuthMode::kShared)
-                                  ? personal_cookies_
-                                  : private_cookies_[space->space_id];
+            // Metadata only: cookie plaintext is never stored or returned.
+            auto cookies = state_.ListCookiesForSpace(space->space_id);
             std::ostringstream oss;
             oss << "{\"cookies\":[";
-            bool first = true;
-            for (const auto& [k, v] : jar) {
-              if (!first) oss << ",";
-              first = false;
-              oss << "{\"name\":" << EscapeJson(k)
-                  << ",\"value\":" << EscapeJson(v) << "}";
+            for (size_t i = 0; i < cookies.size(); ++i) {
+              if (i > 0) oss << ",";
+              oss << SerializeCookieMeta(cookies[i]);
             }
             oss << "]}";
             reply = MakeOkReply(id, oss.str());
+          } else if (cdp_method == "Network.setCookie") {
+            // Simulated cookie write: ONLY CookieMeta is stored; the CDP
+            // `value` field is read-and-discarded and never enters state.
+            const std::string cname = JsonStringField(cp, "name");
+            const std::string cdomain = JsonStringField(cp, "domain");
+            const std::string curl = JsonStringField(cp, "url");
+            std::string dom = NormalizeDomain(cdomain);
+            if (dom.empty() && !curl.empty()) {
+              dom = NormalizeDomain(ExtractUrlHost(curl));
+            }
+            if (cname.empty() || dom.empty()) {
+              reply = MakeErrorReply(
+                  id, "ERR_INVALID_PARAMS",
+                  "Network.setCookie requires name plus domain or url");
+            } else {
+              CookieMeta meta;
+              meta.name = cname;
+              meta.domain = dom;
+              meta.http_only = JsonBoolField(cp, "httpOnly", false);
+              meta.secure = JsonBoolField(cp, "secure", false);
+              // Mirror Chromium's CanonicalCookie::IsHostOnly(): a Domain
+              // attribute written with a leading "." is a domain cookie
+              // (subdomain tree), anything else (bare domain or url-derived)
+              // stays host-only and must never be inherited by subdomains.
+              std::string raw_dom_trimmed = cdomain;
+              while (!raw_dom_trimmed.empty() &&
+                     std::isspace(static_cast<unsigned char>(
+                         raw_dom_trimmed.front()))) {
+                raw_dom_trimmed.erase(raw_dom_trimmed.begin());
+              }
+              meta.is_host_only = raw_dom_trimmed.empty() ||
+                                  raw_dom_trimmed.front() != '.';
+              const double expires = JsonNumberField(cp, "expires", 0.0);
+              if (expires > 0) {
+                meta.is_persistent = true;
+                meta.expires_at_ms = static_cast<int64_t>(expires * 1000.0);
+                meta.is_expired = meta.expires_at_ms <= now_ms;
+              }
+              auto set_st = state_.SetCookieMetaForSpace(space->space_id, meta);
+              if (!set_st.ok) {
+                reply = MakeErrorReply(id, set_st.error_code, set_st.message);
+              } else {
+                const bool login_completed =
+                    maybe_auto_complete_login(space->space_id);
+                reply = MakeOkReply(
+                    id, std::string("{\"success\":true,\"ok\":true,\"method\":"
+                                    "\"Network.setCookie\",\"loginCompleted\":") +
+                            (login_completed ? "true" : "false") + "}");
+              }
+            }
+          } else if (cdp_method == "Network.deleteCookies") {
+            const std::string cname = JsonStringField(cp, "name");
+            const std::string cdomain = JsonStringField(cp, "domain");
+            const std::string curl = JsonStringField(cp, "url");
+            std::string dom = NormalizeDomain(cdomain);
+            if (dom.empty() && !curl.empty()) {
+              dom = NormalizeDomain(ExtractUrlHost(curl));
+            }
+            auto del_st =
+                state_.DeleteCookiesForSpace(space->space_id, dom, cname);
+            if (!del_st.ok) {
+              reply = MakeErrorReply(id, del_st.error_code, del_st.message);
+            } else {
+              maybe_auto_complete_login(space->space_id);
+              reply = MakeOkReply(
+                  id, "{\"ok\":true,\"method\":" + EscapeJson(cdp_method) + "}");
+            }
+          } else if (cdp_method == "Network.clearBrowserCookies") {
+            // Scoped / private / identity spaces clear ONLY their own bucket.
+            auto del_st = state_.DeleteCookiesForSpace(space->space_id, "", "");
+            if (!del_st.ok) {
+              reply = MakeErrorReply(id, del_st.error_code, del_st.message);
+            } else {
+              maybe_auto_complete_login(space->space_id);
+              reply = MakeOkReply(
+                  id, "{\"ok\":true,\"method\":" + EscapeJson(cdp_method) + "}");
+            }
           } else if (cdp_method == "Page.navigate") {
             if (!nav_target.empty()) {
               state_.UpdatePageUrl(pid, nav_target, false);
+              state_.NotifyLoginPageNavigated(page->space_id, nav_target);
+              maybe_auto_complete_login(page->space_id);
             }
             reply = MakeOkReply(
                 id, "{\"frameId\":" + EscapeJson("frame_" + pid) + "}");
@@ -1225,6 +1977,327 @@ std::string RpcRouter::HandleClientRequestJson(
       }
       oss << "]}";
       reply = MakeOkReply(id, oss.str());
+    } else if (method == "page.snapshot") {
+      std::string pid =
+          params.Get("pageId") ? params.Get("pageId")->AsString() : "";
+      auto st = state_.AuthorizeAgentPageAccess(pid, caller_agent_id, is_host);
+      if (!st.ok) {
+        reply = MakeErrorReply(id, st.error_code, st.message);
+      } else {
+        auto page = state_.GetPage(pid);
+        reply = MakeOkReply(
+            id, "{\"pageId\":" + EscapeJson(pid) +
+                    ",\"url\":" + EscapeJson(page ? page->url : "") +
+                    ",\"title\":\"\",\"textExcerpt\":\"\",\"elements\":[],"
+                    "\"builtinReadOnly\":true}");
+      }
+    } else if (method == "page.checkInteraction") {
+      std::string pid =
+          params.Get("pageId") ? params.Get("pageId")->AsString() : "";
+      auto st = state_.AuthorizeAgentPageAccess(pid, caller_agent_id, is_host);
+      if (!st.ok) {
+        reply = MakeErrorReply(id, st.error_code, st.message);
+      } else {
+        std::string text = params.Get("elementText")
+                               ? params.Get("elementText")->AsString()
+                               : "";
+        std::string aria = params.Get("ariaLabel")
+                               ? params.Get("ariaLabel")->AsString()
+                               : "";
+        std::string action = params.Get("formAction")
+                                 ? params.Get("formAction")->AsString()
+                                 : "";
+        std::string href =
+            params.Get("href") ? params.Get("href")->AsString() : "";
+        auto sec =
+            CheckAccountSensitiveInteraction(text, aria, action, href);
+        if (sec.verdict == SecurityVerdict::kRequireHumanTakeover) {
+          auto page = state_.GetPage(pid);
+          if (page.has_value()) {
+            auto tk_st = state_.EnforceSecurityTakeover(page->space_id, pid);
+            if (tk_st.ok) {
+              pending_event_name = "takeover.changed";
+              pending_event_params =
+                  "{\"spaceId\":" + EscapeJson(page->space_id) +
+                  ",\"pageId\":" + EscapeJson(pid) +
+                  ",\"reason\":" + EscapeJson(sec.reason) +
+                  ",\"controlState\":\"USER_ACTIVE\"}";
+            }
+          }
+          reply = MakeErrorReply(id, "ERR_SENSITIVE_ACTION_REQUIRES_HUMAN",
+                                 sec.message);
+        } else {
+          reply = MakeOkReply(id, "{\"allowed\":true}");
+        }
+      }
+    } else if (method == "egress.get_summary") {
+      std::optional<std::string> sid;
+      std::optional<std::string> pid;
+      if (const auto* s = params.Get("spaceId"); s && s->IsString() && !s->AsString().empty()) {
+        sid = s->AsString();
+      }
+      if (const auto* p = params.Get("pageId"); p && p->IsString() && !p->AsString().empty()) {
+        pid = p->AsString();
+      }
+      if (pid.has_value() && !is_host) {
+        auto pg = state_.GetPage(*pid);
+        if (pg.has_value() && !pg->assigned_agent_id.empty() &&
+            pg->assigned_agent_id != caller_agent_id) {
+          reply = MakeErrorReply(id, "ERR_PAGE_LOCKED_BY_OTHER_AGENT",
+                                 "Page is exclusively assigned to another AI agent");
+        }
+      }
+      if (reply.empty()) {
+        auto summaries = state_.GetEgressSummaries(sid, pid);
+        std::ostringstream oss;
+        oss << "{\"summaries\":[";
+        bool first = true;
+        for (const auto& s : summaries) {
+          if (!is_host) {
+            auto pg = state_.GetPage(s.page_id);
+            if (!pg.has_value() ||
+                (!pg->assigned_agent_id.empty() &&
+                 pg->assigned_agent_id != caller_agent_id)) {
+              continue;
+            }
+          }
+          if (!first) oss << ",";
+          first = false;
+          oss << SerializeEgressPageSummary(s);
+        }
+        oss << "]}";
+        reply = MakeOkReply(id, oss.str());
+      }
+    } else if (method == "egress.get_events") {
+      std::optional<std::string> sid;
+      std::optional<std::string> pid;
+      if (const auto* s = params.Get("spaceId"); s && s->IsString() && !s->AsString().empty()) {
+        sid = s->AsString();
+      }
+      if (const auto* p = params.Get("pageId"); p && p->IsString() && !p->AsString().empty()) {
+        pid = p->AsString();
+      }
+      size_t limit = 100;
+      if (const auto* lim = params.Get("limit"); lim && lim->IsNumber()) {
+        int64_t lv = lim->AsInt(100);
+        if (lv > 0) {
+          limit = static_cast<size_t>(std::min<int64_t>(lv, 500));
+        }
+      }
+      if (pid.has_value() && !is_host) {
+        auto pg = state_.GetPage(*pid);
+        if (pg.has_value() && !pg->assigned_agent_id.empty() &&
+            pg->assigned_agent_id != caller_agent_id) {
+          reply = MakeErrorReply(id, "ERR_PAGE_LOCKED_BY_OTHER_AGENT",
+                                 "Page is exclusively assigned to another AI agent");
+        }
+      }
+      if (reply.empty()) {
+        // 非宿主查询先传 limit=0 拉取全量事件，按可见页 fail-closed 过滤后再截断至 limit，
+        // 避免他方页面事件挤占配额或已移除页面残留桶被读取。
+        auto events = state_.GetEgressEvents(sid, pid, is_host ? limit : 0);
+        std::vector<EgressEventRecord> filtered;
+        filtered.reserve(events.size());
+        for (const auto& ev : events) {
+          if (!is_host) {
+            auto pg = state_.GetPage(ev.page_id);
+            if (!pg.has_value() ||
+                (!pg->assigned_agent_id.empty() &&
+                 pg->assigned_agent_id != caller_agent_id)) {
+              continue;
+            }
+          }
+          filtered.push_back(ev);
+        }
+        if (filtered.size() > limit) {
+          filtered.erase(filtered.begin(),
+                         filtered.begin() + (filtered.size() - limit));
+        }
+        std::ostringstream oss;
+        oss << "{\"events\":[";
+        bool first = true;
+        for (const auto& ev : filtered) {
+          if (!first) oss << ",";
+          first = false;
+          oss << SerializeEgressEvent(ev);
+        }
+        oss << "]}";
+        reply = MakeOkReply(id, oss.str());
+      }
+    } else if (method == "egress.get_policy") {
+      std::optional<std::string> sid;
+      std::optional<std::string> pid;
+      if (const auto* s = params.Get("spaceId"); s && s->IsString() && !s->AsString().empty()) {
+        sid = s->AsString();
+      }
+      if (const auto* p = params.Get("pageId"); p && p->IsString() && !p->AsString().empty()) {
+        pid = p->AsString();
+      }
+      if (pid.has_value() && !is_host) {
+        auto pg = state_.GetPage(*pid);
+        if (pg.has_value() && !pg->assigned_agent_id.empty() &&
+            pg->assigned_agent_id != caller_agent_id) {
+          reply = MakeErrorReply(id, "ERR_PAGE_LOCKED_BY_OTHER_AGENT",
+                                 "Page is exclusively assigned to another AI agent");
+        }
+      }
+      if (reply.empty()) {
+        if (!sid.has_value() && !pid.has_value()) {
+          auto spaces = state_.ListSpaces();
+          std::ostringstream oss;
+          oss << "{\"policies\":[";
+          bool first = true;
+          for (const auto& sp : spaces) {
+            if (!is_host) {
+              auto sp_pages = state_.ListPages(sp.space_id);
+              bool has_accessible = sp_pages.empty();
+              for (const auto& pg : sp_pages) {
+                if (pg.assigned_agent_id.empty() ||
+                    pg.assigned_agent_id == caller_agent_id) {
+                  has_accessible = true;
+                  break;
+                }
+              }
+              if (!has_accessible) {
+                continue;
+              }
+            }
+            if (!first) oss << ",";
+            first = false;
+            EffectiveSecurityPolicy pol;
+            state_.GetEffectiveSecurityPolicy(sp.space_id, std::nullopt, &pol);
+            oss << SerializeEgressPolicyInfo(pol);
+          }
+          oss << "]}";
+          reply = MakeOkReply(id, oss.str());
+        } else {
+          if (!is_host && sid.has_value() && !pid.has_value()) {
+            auto sp_pages = state_.ListPages(*sid);
+            bool has_accessible = sp_pages.empty();
+            for (const auto& pg : sp_pages) {
+              if (pg.assigned_agent_id.empty() ||
+                  pg.assigned_agent_id == caller_agent_id) {
+                has_accessible = true;
+                break;
+              }
+            }
+            if (!has_accessible) {
+              reply = MakeErrorReply(
+                  id, "ERR_PAGE_LOCKED_BY_OTHER_AGENT",
+                  "Space contains only pages exclusively assigned to another AI agent");
+            }
+          }
+          if (reply.empty()) {
+            EffectiveSecurityPolicy pol;
+            auto st = state_.GetEffectiveSecurityPolicy(sid, pid, &pol);
+            if (!st.ok) {
+              reply = MakeErrorReply(id, st.error_code, st.message);
+            } else {
+              reply = MakeOkReply(id, SerializeEgressPolicyInfo(pol));
+            }
+          }
+        }
+      }
+    } else if (method == "egress.set_policy") {
+      if (!is_host) {
+        reply = MakeErrorReply(
+            id, "ERR_HOST_ONLY_METHOD",
+            "egress.set_policy is restricted to the host (AI agents cannot "
+            "modify egressPolicy, writePolicy, or allowlists)");
+      } else {
+        std::optional<std::string> sid;
+        std::optional<std::string> pid;
+        if (const auto* s = params.Get("spaceId"); s && s->IsString() && !s->AsString().empty()) {
+          sid = s->AsString();
+        }
+        if (const auto* p = params.Get("pageId"); p && p->IsString() && !p->AsString().empty()) {
+          pid = p->AsString();
+        }
+        if (!sid.has_value() && pid.has_value()) {
+          if (auto pg = state_.GetPage(*pid); pg.has_value()) {
+            sid = pg->space_id;
+          }
+        }
+        if (!sid.has_value() && !pid.has_value()) {
+          reply = MakeErrorReply(id, "ERR_INVALID_PARAMS",
+                                 "spaceId or pageId is required");
+        } else {
+          OpStatus st = OpStatus::Ok();
+          const JsonValue* ep_val = params.Get("egressPolicy");
+          if (!ep_val) {
+            ep_val = params.Get("policy");
+          }
+          if (params.Get("clearPageOverride") &&
+              params.Get("clearPageOverride")->AsBool(false)) {
+            if (!pid.has_value()) {
+              st = OpStatus::Error("ERR_INVALID_PARAMS",
+                                   "pageId is required for clearPageOverride");
+            } else {
+              st = state_.SetPageEgressPolicy(*pid, std::nullopt);
+            }
+          } else if (ep_val && ep_val->IsString()) {
+            auto parsed = ParseEgressPolicy(ep_val->AsString());
+            if (!parsed.has_value()) {
+              st = OpStatus::Error(
+                  "ERR_INVALID_PARAMS",
+                  "Invalid egressPolicy (expected audit, enforce_exfil, or enforce_strict)");
+            } else if (pid.has_value()) {
+              st = state_.SetPageEgressPolicy(*pid, *parsed);
+            } else {
+              st = state_.SetSpaceEgressPolicy(*sid, *parsed);
+            }
+          }
+          if (st.ok) {
+            if (const auto* wp = params.Get("writePolicy");
+                wp && wp->IsString()) {
+              auto parsed = ParseWritePolicy(wp->AsString());
+              if (!parsed.has_value()) {
+                st = OpStatus::Error(
+                    "ERR_INVALID_PARAMS",
+                    "Invalid writePolicy (expected read_only, confirm, or full)");
+              } else {
+                st = state_.SetSpaceWritePolicy(*sid, *parsed);
+              }
+            }
+          }
+          if (st.ok) {
+            if (const auto* domains = params.Get("allowedDomains");
+                domains && domains->IsArray()) {
+              st = state_.SetSpaceEgressAllowedDomains(
+                  *sid, ExtractStringArray(domains));
+            }
+          }
+          if (st.ok) {
+            if (const auto* adds = params.Get("addAllowedDomains");
+                adds && adds->IsArray()) {
+              for (const auto& d : ExtractStringArray(adds)) {
+                st = state_.AddSpaceEgressAllowedDomain(*sid, d);
+                if (!st.ok) break;
+              }
+            }
+          }
+          if (st.ok) {
+            if (const auto* rems = params.Get("removeAllowedDomains");
+                rems && rems->IsArray()) {
+              for (const auto& d : ExtractStringArray(rems)) {
+                st = state_.RemoveSpaceEgressAllowedDomain(*sid, d);
+                if (!st.ok) break;
+              }
+            }
+          }
+          if (!st.ok) {
+            reply = MakeErrorReply(id, st.error_code, st.message);
+          } else {
+            EffectiveSecurityPolicy eff;
+            auto gst = state_.GetEffectiveSecurityPolicy(sid, pid, &eff);
+            if (!gst.ok) {
+              reply = MakeErrorReply(id, gst.error_code, gst.message);
+            } else {
+              reply = MakeOkReply(id, SerializeEgressPolicyInfo(eff));
+            }
+          }
+        }
+      }
     } else if (method == "page.listNativeTabs") {
       reply = MakeOkReply(id, "{\"tabs\":[]}");
     } else if (method == "page.attachActiveTab") {
@@ -1251,7 +2324,21 @@ std::string RpcRouter::HandleClientRequestJson(
   if (!pending_event_name.empty()) {
     EmitEvent(pending_event_name, pending_event_params);
   }
+  for (const auto& [event_name, event_params] : extra_events) {
+    EmitEvent(event_name, event_params);
+  }
   return reply;
+}
+
+EgressDecision RpcRouter::NotifyEgressRequestForTest(
+    const std::string& page_id,
+    const std::string& target_url,
+    const std::string& method,
+    EgressRequestKind kind,
+    int64_t timestamp_ms) {
+  std::lock_guard<std::mutex> lock(mu_);
+  return state_.EvaluateAndRecordEgress(page_id, target_url, method, kind,
+                                        false, {}, timestamp_ms);
 }
 
 }  // namespace agent_kernel::core

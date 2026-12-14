@@ -1,0 +1,223 @@
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -104,6 +104,7 @@
+ #include "chrome/browser/external_protocol/external_protocol_handler.h"
+ #include "chrome/browser/favicon/favicon_utils.h"
+ #include "chrome/browser/font_family_cache.h"
++#include "chrome/browser/agent_kernel/agent_egress_throttle.h"
+ #include "chrome/browser/glic/host/glic_url_loader_throttle.h"
+ #include "chrome/browser/glic/host/guest_util.h"
+ #include "chrome/browser/glic/public/features.h"
+@@ -3439,6 +3440,11 @@
+   }
+ #endif
+ 
++  if (agent_kernel::ShouldBlockAgentServiceWorker(context, scope,
++                                                  top_frame_origin)) {
++    return content::AllowServiceWorkerResult::No();
++  }
++
+   Profile* profile = Profile::FromBrowserContext(context);
+   scoped_refptr<content_settings::CookieSettings> cookie_settings =
+       CookieSettingsFactory::GetForProfile(profile);
+@@ -6343,6 +6349,10 @@
+     result.push_back(std::move(glic_throttle));
+   }
+ 
++  agent_kernel::MaybeAppendAgentEgressThrottles(
++      browser_context, wc_getter, frame_tree_node_id,
++      /*force_keepalive=*/false, &result);
++
+   return result;
+ }
+ 
+@@ -6378,6 +6388,10 @@
+     result.push_back(std::move(contextual_tasks_throttle));
+   }
+ 
++  agent_kernel::MaybeAppendAgentEgressThrottles(
++      browser_context, /*wc_getter=*/{}, frame_tree_node_id,
++      /*force_keepalive=*/true, &result);
++
+   return result;
+ }
+ 
+@@ -6993,6 +7007,8 @@
+     glic::GlicSubresourceProxyingURLLoaderFactory::MaybeProxyRequest(
+         frame, factory_builder);
+   }
++  agent_kernel::MaybeProxyAgentSubresourceURLLoaderFactory(
++      browser_context, frame, type, request_initiator, factory_builder);
+ 
+ #if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS)
+   // Install the proxying factory scanning network requests for the
+@@ -7102,6 +7118,9 @@
+ 
+ bool ChromeContentBrowserClient::WillInterceptWebSocket(
+     content::RenderFrameHost* frame) {
++  if (agent_kernel::ShouldInterceptAgentWebSocket(frame)) {
++    return true;
++  }
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+   if (!frame) {
+     return false;
+@@ -7144,6 +7163,9 @@
+     mojo::PendingRemote<network::mojom::WebSocketHandshakeClient>
+         handshake_client,
+     content::ContentBrowserClient::WebSocketOptions options) {
++  if (agent_kernel::MaybeBlockAgentWebSocket(frame, url, &handshake_client)) {
++    return;
++  }
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+   // TODO(crbug.com/40195467): Request w/o a frame also should be proxied.
+   if (!frame) {
+@@ -7153,11 +7175,15 @@
+       extensions::BrowserContextKeyedAPIFactory<extensions::WebRequestAPI>::Get(
+           frame->GetBrowserContext());
+ 
+-  DCHECK(web_request_api);
+-  web_request_api->ProxyWebSocket(
+-      frame, std::move(factory), url, site_for_cookies, user_agent,
+-      std::move(handshake_client), std::move(options.header_client));
++  if (web_request_api && web_request_api->MayHaveProxiesForFrame(frame)) {
++    web_request_api->ProxyWebSocket(
++        frame, std::move(factory), url, site_for_cookies, user_agent,
++        std::move(handshake_client), std::move(options.header_client));
++    return;
++  }
+ #endif
++  std::move(factory).Run(url, {}, std::move(handshake_client),
++                         mojo::NullRemote(), std::move(options.header_client));
+ }
+ 
+ void ChromeContentBrowserClient::WillCreateWebTransport(
+@@ -7168,6 +7194,11 @@
+     mojo::PendingRemote<network::mojom::WebTransportHandshakeClient>
+         handshake_client,
+     WillCreateWebTransportCallback callback) {
++  if (agent_kernel::MaybeBlockAgentWebTransport(
++          process_id, frame_routing_id, url, initiator_origin,
++          &handshake_client, &callback)) {
++    return;
++  }
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+   DCHECK_CURRENTLY_ON(BrowserThread::UI);
+   // TODO(crbug.com/40195467): Add a unit test which calls
+--- a/content/browser/websockets/websocket_connector_impl.cc
++++ b/content/browser/websockets/websocket_connector_impl.cc
+@@ -10,6 +10,7 @@
+ #include "base/not_fatal_until.h"
+ #include "content/browser/devtools/devtools_instrumentation.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
++#include "content/public/browser/agent_worker_websocket_hook.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
+@@ -133,6 +134,12 @@
+     }
+   }
+ 
++  if (!frame &&
++      RunAgentWorkerWebSocketBlockCallback(process->GetBrowserContext(),
++                                           origin_, url, &handshake_client)) {
++    return;
++  }
++
+   content::ContentBrowserClient::WebSocketOptions options =
+       GetContentClient()->browser()->GetWebSocketOptions(frame);
+ 
+--- a/content/public/browser/BUILD.gn
++++ b/content/public/browser/BUILD.gn
+@@ -29,6 +29,8 @@
+   sources = [
+     "active_url_message_filter.cc",
+     "active_url_message_filter.h",
++    "agent_worker_websocket_hook.cc",
++    "agent_worker_websocket_hook.h",
+     "allow_service_worker_result.cc",
+     "allow_service_worker_result.h",
+     "anchor_element_preconnect_delegate.h",
+--- /dev/null
++++ b/content/public/browser/agent_worker_websocket_hook.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 gador Authors.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_PUBLIC_BROWSER_AGENT_WORKER_WEBSOCKET_HOOK_H_
++#define CONTENT_PUBLIC_BROWSER_AGENT_WORKER_WEBSOCKET_HOOK_H_
++
++#include "base/functional/callback.h"
++#include "content/common/content_export.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "services/network/public/mojom/websocket.mojom-forward.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace content {
++
++class BrowserContext;
++
++using AgentWorkerWebSocketBlockCallback = base::RepeatingCallback<bool(
++    BrowserContext* browser_context,
++    const url::Origin& initiator_origin,
++    const GURL& url,
++    mojo::PendingRemote<network::mojom::WebSocketHandshakeClient>*
++        handshake_client)>;
++
++CONTENT_EXPORT void SetAgentWorkerWebSocketBlockCallback(
++    AgentWorkerWebSocketBlockCallback callback);
++
++CONTENT_EXPORT bool RunAgentWorkerWebSocketBlockCallback(
++    BrowserContext* browser_context,
++    const url::Origin& initiator_origin,
++    const GURL& url,
++    mojo::PendingRemote<network::mojom::WebSocketHandshakeClient>*
++        handshake_client);
++
++}  // namespace content
++
++#endif  // CONTENT_PUBLIC_BROWSER_AGENT_WORKER_WEBSOCKET_HOOK_H_
+--- /dev/null
++++ b/content/public/browser/agent_worker_websocket_hook.cc
+@@ -0,0 +1,40 @@
++// Copyright 2026 gador Authors.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/public/browser/agent_worker_websocket_hook.h"
++
++#include <utility>
++
++#include "base/no_destructor.h"
++
++namespace content {
++
++namespace {
++
++AgentWorkerWebSocketBlockCallback& GetCallbackStorage() {
++  static base::NoDestructor<AgentWorkerWebSocketBlockCallback> storage;
++  return *storage;
++}
++
++}  // namespace
++
++void SetAgentWorkerWebSocketBlockCallback(
++    AgentWorkerWebSocketBlockCallback callback) {
++  GetCallbackStorage() = std::move(callback);
++}
++
++bool RunAgentWorkerWebSocketBlockCallback(
++    BrowserContext* browser_context,
++    const url::Origin& initiator_origin,
++    const GURL& url,
++    mojo::PendingRemote<network::mojom::WebSocketHandshakeClient>*
++        handshake_client) {
++  auto& cb = GetCallbackStorage();
++  if (!cb) {
++    return false;
++  }
++  return cb.Run(browser_context, initiator_origin, url, handshake_client);
++}
++
++}  // namespace content

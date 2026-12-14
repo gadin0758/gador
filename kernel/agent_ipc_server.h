@@ -8,13 +8,17 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "base/containers/span.h"
 #include "base/files/file_path.h"
+#include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/values.h"
 #include "chrome/browser/chrome_browser_main_extra_parts.h"
 #include "components/keep_alive_registry/scoped_keep_alive.h"
 
@@ -30,6 +34,62 @@ class UdsPosixServer;
 class AgentCdpBridge;
 class AgentSpaceManager;
 class NetworkTunnelProvider;
+
+// Builds one JSON-RPC error reply frame (defined in agent_ipc_server.cc).
+std::string MakeKernelErrorReply(int64_t id,
+                                 std::string_view code,
+                                 std::string_view message);
+
+// RAII guard around a reply promise: guarantees the promise is fulfilled
+// EXACTLY ONCE. When an async kernel operation is dropped — posted task
+// destroyed without ever running, Mojo pipe disconnect, profile teardown or
+// an early return path — the destructor resolves the promise with
+// ERR_INTERNAL so a waiting worker thread can NEVER observe
+// std::future_error / broken_promise and abort the browser process.
+class ScopedReplyPromise {
+ public:
+  ScopedReplyPromise() = default;
+  explicit ScopedReplyPromise(
+      std::shared_ptr<std::promise<std::string>> promise)
+      : promise_(std::move(promise)) {}
+  ScopedReplyPromise(ScopedReplyPromise&& other) noexcept
+      : id_(other.id_), promise_(std::move(other.promise_)) {}
+  ScopedReplyPromise& operator=(ScopedReplyPromise&& other) noexcept {
+    if (this != &other) {
+      id_ = other.id_;
+      promise_ = std::move(other.promise_);
+    }
+    return *this;
+  }
+  ScopedReplyPromise(const ScopedReplyPromise&) = delete;
+  ScopedReplyPromise& operator=(const ScopedReplyPromise&) = delete;
+  ~ScopedReplyPromise() {
+    Resolve(MakeKernelErrorReply(id_, "ERR_INTERNAL",
+                                 "Async kernel operation aborted"));
+  }
+
+  void set_id(int64_t id) { id_ = id; }
+
+  // Fulfils the promise and disarms the destructor fallback.
+  void Resolve(std::string reply) {
+    std::shared_ptr<std::promise<std::string>> promise = std::move(promise_);
+    promise_.reset();
+    if (!promise) {
+      return;
+    }
+    promise->set_value(std::move(reply));
+  }
+
+  // Hands the raw promise over to a longer-lived owner (pending CDP call) and
+  // disarms the destructor fallback.
+  std::shared_ptr<std::promise<std::string>> Release() {
+    return std::move(promise_);
+  }
+
+ private:
+  int64_t id_ = 0;
+  std::shared_ptr<std::promise<std::string>> promise_;
+};
 
 // Browser-process ExtraParts hosting the 0600 Unix Domain Socket control plane
 // ($XDG_RUNTIME_DIR/gador/ctl.sock) with SO_PEERCRED UID verification and
@@ -63,6 +123,9 @@ class ChromeBrowserMainExtraPartsAgentKernel
     int64_t rpc_id = 0;
     std::string page_id;
     std::shared_ptr<std::promise<std::string>> promise;
+    // 可选自定义处理器：用于内核内置只读快照（page.snapshot）及
+    // Input.* 点击/回车前的交互语义探查。
+    base::OnceCallback<void(base::DictValue)> custom_handler;
   };
 
   // Called on POSIX UDS worker thread; bridges cleanly to Chromium UI thread.
@@ -73,11 +136,10 @@ class ChromeBrowserMainExtraPartsAgentKernel
   std::vector<std::string> BuildReconnectReplayEventsOnWorkerThread();
 
   // Executed strictly on Chromium UI thread.
-  void DispatchRequestOnUiThread(
-      uint64_t connection_id,
-      int32_t peer_pid,
-      const std::string& request_json,
-      std::shared_ptr<std::promise<std::string>> reply_promise);
+  void DispatchRequestOnUiThread(uint64_t connection_id,
+                                 int32_t peer_pid,
+                                 const std::string& request_json,
+                                 ScopedReplyPromise reply_guard);
   void OnCdpMessageOnUiThread(const std::string& page_id,
                               base::span<const uint8_t> payload);
   void FailPendingCdpCallsForPageOnUiThread(const std::string& page_id);

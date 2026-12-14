@@ -43,6 +43,7 @@ export class AgentKernelClient extends EventEmitter {
   #autoReconnect;
   #beforeReconnect;
   #connectPromise = null;
+  #connectingSocket = null;
   #closing = false;
 
   constructor({
@@ -73,13 +74,21 @@ export class AgentKernelClient extends EventEmitter {
       }
       await new Promise((resolve, reject) => {
         const sock = net.createConnection(this.socketPath);
+        this.#connectingSocket = sock;
         const onError = (err) => {
+          if (this.#connectingSocket === sock) this.#connectingSocket = null;
           sock.destroy();
           reject(err);
         };
         sock.once("error", onError);
         sock.once("connect", () => {
           sock.off("error", onError);
+          if (this.#connectingSocket === sock) this.#connectingSocket = null;
+          if (this.#closing) {
+            sock.destroy();
+            reject(new Error("Client closed during connect"));
+            return;
+          }
           this.#decoder = new FrameDecoder();
           this.#socket = sock;
           this.#wireSocket(sock);
@@ -184,6 +193,9 @@ export class AgentKernelClient extends EventEmitter {
   }
 
   async call(method, params = {}, timeoutMs = this.#defaultTimeoutMs) {
+    if (this.#closing) {
+      throw new ProtocolError("ERR_CLIENT_CLOSED", "Client is closed");
+    }
     if (!this.#autoReconnect) {
       return this.#sendOnce(method, params, timeoutMs);
     }
@@ -215,6 +227,13 @@ export class AgentKernelClient extends EventEmitter {
 
   async close() {
     this.#closing = true;
+    if (this.#connectingSocket) {
+      const pending = this.#connectingSocket;
+      this.#connectingSocket = null;
+      try {
+        pending.destroy();
+      } catch {}
+    }
     if (!this.#socket) return;
     const sock = this.#socket;
     this.#socket = null;
@@ -256,14 +275,80 @@ export class AgentKernelClient extends EventEmitter {
   listPendingNavigations(pageId = undefined) {
     return this.call("page.listPendingNavigations", pageId ? { pageId } : {});
   }
-  approveNavigation(requestId, decision = "allow_once", executeNow = true) {
-    return this.call("page.approveNavigation", { requestId, decision, executeNow });
+  approveNavigation(requestId, decision = "allow_once", executeNow = true, persistGlobal = false, extraParams = {}) {
+    return this.call("page.approveNavigation", {
+      requestId,
+      decision,
+      executeNow,
+      persistGlobal: Boolean(persistGlobal),
+      ...extraParams,
+    });
   }
-  createSpace(params) {
+  // Host-only global cross-site login/verification allowlist.
+  // Extra params (e.g. { fromHost: true }) are merged for host-side callers.
+  getAllowedDomains(params = {}) {
+    return this.call("navigation.getAllowedDomains", { ...params });
+  }
+  addAllowedDomain(domain, params = {}) {
+    return this.call("navigation.addAllowedDomain", { domain, ...params });
+  }
+  removeAllowedDomain(domain, params = {}) {
+    return this.call("navigation.removeAllowedDomain", { domain, ...params });
+  }
+  setAllowedDomains(domains, params = {}) {
+    return this.call("navigation.setAllowedDomains", {
+      domains: Array.isArray(domains) ? domains : [],
+      ...params,
+    });
+  }
+  createSpace(options = {}) {
+    // Backward compatible: existing callers pass a plain params object
+    // (name/authMode/viewport/fromHost/...) which is forwarded verbatim.
+    if (!options || typeof options !== "object" || Array.isArray(options)) {
+      return this.call("space.create", options);
+    }
+    const params = { ...options };
+    // Named Identity Profile + Scoped Cookie Projection contract fields are
+    // passed through only when explicitly provided (never send undefined).
+    for (const key of [
+      "authMode",
+      "name",
+      "viewport",
+      "identity",
+      "inheritDomains",
+      "writeBack",
+    ]) {
+      if (options[key] === undefined) {
+        delete params[key];
+      } else {
+        params[key] = options[key];
+      }
+    }
     return this.call("space.create", params);
   }
-  listSpaces() {
-    return this.call("space.list");
+  listSpaces(options = {}) {
+    const params = {};
+    if (options && typeof options === "object" && !Array.isArray(options)) {
+      if (options.domains !== undefined) params.domains = options.domains;
+      if (options.authHints !== undefined) params.authHints = options.authHints;
+    }
+    return this.call("space.list", params);
+  }
+  spaceAuthStatus(spaceId, domains, authHints = undefined) {
+    const params = { spaceId, domains };
+    if (authHints !== undefined) params.authHints = authHints;
+    return this.call("space.authStatus", params);
+  }
+  requestLogin(spaceId, domain, loginUrl = undefined, options = {}) {
+    const params = { spaceId, domain };
+    if (loginUrl !== undefined && loginUrl !== null) params.loginUrl = loginUrl;
+    const opts = options && typeof options === "object" ? options : {};
+    if (opts.authHints !== undefined) params.authHints = opts.authHints;
+    if (opts.stableMs !== undefined) params.stableMs = opts.stableMs;
+    return this.call("space.requestLogin", params);
+  }
+  completeLogin(spaceId, trigger = "manual_button") {
+    return this.call("space.completeLogin", { spaceId, trigger });
   }
   closeSpace(spaceId) {
     return this.call("space.close", { spaceId });
@@ -283,8 +368,10 @@ export class AgentKernelClient extends EventEmitter {
   detachView(pageId) {
     return this.call("page.detachView", { pageId });
   }
-  requestTakeover(spaceId, reason, pageId = undefined) {
-    return this.call("takeover.request", { spaceId, reason, pageId });
+  // options may carry { approvePendingNavigation, requestId } for host-side
+  // "take over AND approve the pending cross-domain login navigation" flows.
+  requestTakeover(spaceId, reason, pageId = undefined, options = {}) {
+    return this.call("takeover.request", { spaceId, reason, pageId, ...(options || {}) });
   }
   releaseTakeover(spaceId) {
     return this.call("takeover.release", { spaceId });
@@ -300,5 +387,39 @@ export class AgentKernelClient extends EventEmitter {
   }
   getNetworkStatus(scope = undefined) {
     return this.call("network.getStatus", scope ? { scope } : {});
+  }
+
+  // ---- Built-in read-only snapshot + semantic interaction guard ----
+  // page.snapshot is served by the kernel itself (no arbitrary JS), so it
+  // still works when the space writePolicy is read_only.
+  snapshotPage(pageId, params = {}) {
+    return this.call("page.snapshot", { pageId, ...params });
+  }
+  // Semantic-layer high-risk check (elementText/ariaLabel/formAction/href).
+  // On a hit the kernel flips the space to USER_ACTIVE and rejects with
+  // ERR_SENSITIVE_ACTION_REQUIRES_HUMAN.
+  checkInteraction(pageId, params = {}) {
+    return this.call("page.checkInteraction", { pageId, ...params });
+  }
+
+  // ---- Outbound domain audit / write-policy fence (read-only) ----
+  getEgressSummary(params = {}) {
+    return this.call("egress.get_summary", { ...params });
+  }
+  getEgressEvents(params = {}) {
+    return this.call("egress.get_events", { ...params });
+  }
+  getEgressPolicy(params = {}) {
+    return this.call("egress.get_policy", { ...params });
+  }
+  // HOST-ONLY: egress policy, write policy, and allowlist mutation.
+  // Never call this from the MCP server / AI tools: the kernel rejects
+  // non-host callers with ERR_HOST_ONLY_METHOD and it must not be exposed
+  // as an MCP tool at all. `fromHost: true` is attached by default.
+  setEgressPolicy(params = {}) {
+    return this.call("egress.set_policy", {
+      ...params,
+      fromHost: params.fromHost === undefined ? true : Boolean(params.fromHost),
+    });
   }
 }

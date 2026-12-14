@@ -30,9 +30,46 @@
 ```
 
 打包后可直接指向 `./dist/gador/bin/gador-mcp`。MCP Server 同时暴露：
-- **Tools**：内核原语 + 高层网页自操作工具 + 模块发现工具（`module_list`）+ VPN 独立模块工具 + 隐私指纹防护独立模块工具（`privacy_shield_get`、`privacy_shield_set`、`privacy_audit_page`）+ 自动加载的 `clients/site-plugins/` 站点工具；
+- **Tools**：内核原语 + 高层网页自操作工具 + 模块发现工具（`module_list`）+ VPN 独立模块工具 + 隐私指纹防护独立模块工具（`privacy_shield_get`、`privacy_shield_set`、`privacy_audit_page`）+ 身份/登录态工具（`space_create` 具名身份与作用域投影、`space_list` 带 `domains` 的 `authSummary`、`space_auth_status`、`space_request_login`）+ 自动加载的 `clients/site-plugins/` 站点工具；
 - **Resources**：`gador://skill`、`gador://spaces`、`gador://pages`、`gador://network`、`gador://vpn-profiles`、`gador://privacy-shield`、`gador://modules`；
 - **Prompts**：`start_shared_task`、`start_private_vpn_task`、`request_human_takeover`、`debug_environment_privacy`。
+
+---
+
+## 2.1 空间认证模式、登录态查询与人工登录交接（协议与 MCP 对照）
+
+| 能力 | 协议方法 | MCP 工具 | 说明 |
+| :--- | :--- | :--- | :--- |
+| 创建空间 | `space.create` | `space_create` | `authMode`: `shared` / `private` / `scoped` / `identity`；提供 `identity`（具名档案 `user-data-dir/identities/<name>/`）时 `authMode` 可省略；`scoped` 必填 `inheritDomains`；`writeBack` 默认 `false`，必须保持 `false`（单向只读 Cookie 投影） |
+| 列出空间 | `space.list` | `space_list` | 传入 `domains` 时自动附带站点插件 `authHints`，每个空间返回 `authSummary`（不含 Cookie 值） |
+| 登录态查询 | `space.authStatus` | `space_auth_status` | `{ spaceId, domains: [{ domain, status, expiresAt?, source }] }`，`status` 为 `logged_in` / `logged_out` / `unknown`，`source` 为 `site_rule` / `heuristic`；**永不返回 Cookie 明文或 Token** |
+| 人工登录交接 | `space.requestLogin` | `space_request_login` | 打开登录页并冻结 Agent 写入（`USER_ACTIVE`），弹出可见窗口与「我已登录，交回 AI」按钮，Cookie/导航稳定 `stableMs`（500..5000）后自动交回；无窗口环境诚实返回 `ERR_VIEW_MOUNT_UNAVAILABLE` |
+| 交回控制 | `space.completeLogin` | （内核侧/宿主按钮） | `{ ok, spaceId, controlState, trigger }`，`trigger` 为 `manual_button` / `auto_cookie_stable` / `auto_navigation_stable`，并推送事件 `space.loginCompleted` |
+
+```js
+// 具名身份档案
+await client.createSpace({ name: "work", identity: "work-acct" });
+
+// 主档案只读 Cookie 投影（单向，不回写）
+await client.createSpace({
+  name: "github-readonly",
+  authMode: "scoped",
+  inheritDomains: ["github.com"],
+  writeBack: false,
+});
+
+// 登录态查询（结果不含任何 Cookie 值）
+await client.spaceAuthStatus(spaceId, ["github.com"], authHints);
+
+// 人工登录交接 + 交回
+await client.requestLogin(spaceId, "github.com", "https://github.com/login", {
+  authHints,
+  stableMs: 1500,
+});
+await client.completeLogin(spaceId, "manual_button");
+```
+
+`agent.capabilities` 的 `supportedAuthModes` 给出当前内核支持的完整集合（旧内核可能仅在 `authModes` 中返回 `shared` / `private`）。
 
 ---
 

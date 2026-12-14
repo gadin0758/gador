@@ -265,6 +265,126 @@ test("Multi-Layer Defense-in-Depth Gate: Kernel/UDS, MCP/Plugins, HTTP/UI, Verif
       assert.equal(extRes.status, 403, `Third-party extension must be blocked on ${privPath}`);
     }
 
+    // M8b: UI /api/rpc C3 (loopback port-bound Origin/Referer + strict application/json Content-Type)
+    // and O7 (arbitrary chrome-extension:// cannot call takeover.release or egress.set_policy)
+    const crossPortOriginRes = await rawHttpRequest({
+      port: ui.port,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: {
+        Host: `127.0.0.1:${ui.port}`,
+        Origin: "http://localhost:3000",
+        "Content-Type": "text/plain",
+      },
+      body: JSON.stringify({
+        method: "egress.set_policy",
+        params: { spaceId: sp.spaceId, egressPolicy: "audit", writePolicy: "full" },
+      }),
+    });
+    assert.equal(
+      crossPortOriginRes.status,
+      403,
+      "C3: loopback page on a different port (localhost:3000) must be blocked by Origin guard"
+    );
+
+    const crossPortRefRes = await rawHttpRequest({
+      port: ui.port,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: {
+        Host: `127.0.0.1:${ui.port}`,
+        Referer: "http://127.0.0.1:3000/attack.html",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        method: "egress.set_policy",
+        params: { spaceId: sp.spaceId, egressPolicy: "audit" },
+      }),
+    });
+    assert.equal(
+      crossPortRefRes.status,
+      403,
+      "C3: loopback Referer on a different port must be blocked"
+    );
+
+    const textPlainRpcRes = await rawHttpRequest({
+      port: ui.port,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: {
+        Host: `127.0.0.1:${ui.port}`,
+        Origin: `http://127.0.0.1:${ui.port}`,
+        "Content-Type": "text/plain",
+      },
+      body: JSON.stringify({
+        method: "egress.set_policy",
+        params: { spaceId: sp.spaceId, egressPolicy: "audit" },
+      }),
+    });
+    assert.equal(
+      textPlainRpcRes.status,
+      415,
+      "C3: /api/rpc must reject text/plain CORS-safelisted Content-Type with 415"
+    );
+    assert.equal(JSON.parse(textPlainRpcRes.body).code, "ERR_UNSUPPORTED_MEDIA_TYPE");
+
+    for (const blockedMethod of ["takeover.release", "egress.set_policy"]) {
+      const extRpcRes = await rawHttpRequest({
+        port: ui.port,
+        method: "POST",
+        reqPath: "/api/rpc",
+        headers: {
+          Host: `127.0.0.1:${ui.port}`,
+          Origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          method: blockedMethod,
+          params: { spaceId: sp.spaceId, egressPolicy: "audit" },
+        }),
+      });
+      assert.equal(
+        extRpcRes.status,
+        403,
+        `O7/C3: arbitrary chrome-extension:// must be blocked from calling ${blockedMethod}`
+      );
+      assert.equal(JSON.parse(extRpcRes.body).code, "ERR_FORBIDDEN_EXTENSION_ORIGIN");
+    }
+
+    const validSamePortRpcRes = await rawHttpRequest({
+      port: ui.port,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: {
+        Host: `127.0.0.1:${ui.port}`,
+        Origin: `http://127.0.0.1:${ui.port}`,
+        "Content-Type": "application/json; charset=utf-8",
+      },
+      body: JSON.stringify({
+        method: "egress.get_policy",
+        params: { spaceId: sp.spaceId },
+      }),
+    });
+    assert.equal(validSamePortRpcRes.status, 200);
+    assert.equal(JSON.parse(validSamePortRpcRes.body).ok, true);
+
+    const validSettingsRpcRes = await rawHttpRequest({
+      port: ui.port,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: {
+        Host: `127.0.0.1:${ui.port}`,
+        Origin: "chrome://settings",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        method: "egress.set_policy",
+        params: { spaceId: sp.spaceId, egressPolicy: "enforce_strict" },
+      }),
+    });
+    assert.equal(validSettingsRpcRes.status, 200);
+    assert.equal(JSON.parse(validSettingsRpcRes.body).result.egressPolicy, "enforce_strict");
+
     // M9: /api/user/open-native control-char injection, '--' separator, security headers, static traversal
     launchedNativeCalls.length = 0;
     const flagInjRes = await rawHttpRequest({

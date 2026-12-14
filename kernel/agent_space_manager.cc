@@ -10,10 +10,12 @@
 #include <unordered_set>
 #include <utility>
 
+#include "base/barrier_closure.h"
 #include "base/command_line.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
@@ -28,6 +30,7 @@
 #include "base/values.h"
 #include "build/build_config.h"
 #include "chrome/browser/agent_kernel/agent_offscreen_host.h"
+#include "chrome/browser/agent_kernel/core/auth_status.h"
 #include "chrome/browser/agent_kernel/core/kernel_state.h"
 #include "chrome/browser/agent_kernel/core/page_lifecycle_policy.h"
 #include "chrome/browser/agent_kernel/core/process_tree_memory.h"
@@ -39,7 +42,11 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_destroyer.h"
 #include "chrome/browser/profiles/profile_selections.h"
+#include "chrome/common/pref_names.h"
+#include "components/history/core/common/pref_names.h"
 #include "components/keep_alive_registry/keep_alive_types.h"
+#include "components/prefs/pref_service.h"
+#include "components/sync/base/pref_names.h"
 #include "content/browser/renderer_host/render_process_host_impl.h"
 #include "content/browser/renderer_host/text_input_manager.h"
 #include "content/browser/web_contents/web_contents_impl.h"
@@ -47,6 +54,7 @@
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
+#include "content/public/browser/storage_partition.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/browser/web_contents_user_data.h"
@@ -56,8 +64,17 @@
 #include "extensions/browser/extension_registrar.h"
 #include "extensions/browser/extension_registry.h"
 #include "extensions/browser/extension_system.h"
+#include "extensions/browser/pref_names.h"
 #include "extensions/common/extension.h"
 #include "extensions/common/mojom/manifest.mojom-shared.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
+#include "mojo/public/cpp/bindings/receiver.h"
+#include "net/cookies/canonical_cookie.h"
+#include "net/cookies/cookie_access_result.h"
+#include "net/cookies/cookie_change_dispatcher.h"
+#include "net/cookies/cookie_options.h"
+#include "net/cookies/cookie_util.h"
+#include "services/network/public/mojom/cookie_manager.mojom.h"
 #include "ui/base/ime/mojom/text_input_state.mojom.h"
 #include "ui/base/ime/text_input_type.h"
 #include "ui/gfx/geometry/rect.h"
@@ -241,6 +258,12 @@ class NativeTabLifecycleObserver : public content::WebContentsObserver {
         !manager_) {
       return;
     }
+    // While the human owns the space (USER_ACTIVE) every navigation is
+    // natural: SSO/OAuth redirects, login form posts and meta-refresh chains
+    // must never be intercepted or queued for host approval.
+    if (manager_->IsPageInUserActiveSpace(page_id_)) {
+      return;
+    }
     const std::string spec = navigation_handle->GetURL().spec();
     // Only intercept renderer-initiated navigations (link clicks / JS redirects /
     // meta-refresh / form submits) without human user gesture when an AI agent
@@ -252,6 +275,24 @@ class NativeTabLifecycleObserver : public content::WebContentsObserver {
       if (!nav_st.ok) {
         web_contents()->Stop();
       }
+    }
+  }
+
+  void DidFinishNavigation(
+      content::NavigationHandle* navigation_handle) override {
+    if (!navigation_handle || !manager_) {
+      return;
+    }
+    if (!navigation_handle->IsInPrimaryMainFrame() ||
+        !navigation_handle->HasCommitted() ||
+        navigation_handle->IsErrorPage()) {
+      return;
+    }
+    // Keep page->url / page->locked_domain aligned with where the human
+    // actually landed while in control (e.g. the IdP page of an SSO flow).
+    if (manager_->IsPageInUserActiveSpace(page_id_)) {
+      manager_->SyncPageDomainFromCommit(page_id_,
+                                         navigation_handle->GetURL().spec());
     }
   }
 
@@ -326,12 +367,58 @@ AgentPageRecord::~AgentPageRecord() {
   }
 }
 
+// 将 CanonicalCookie 列表转换为纯元数据（绝不读取或传播 cookie.Value()）。
+std::vector<core::CookieMeta> CanonicalCookiesToMeta(
+    const net::CookieList& cookies) {
+  const base::Time now = base::Time::Now();
+  std::vector<core::CookieMeta> out;
+  out.reserve(cookies.size());
+  for (const auto& c : cookies) {
+    core::CookieMeta meta;
+    meta.name = c.Name();
+    meta.domain = c.Domain();
+    meta.http_only = c.IsHttpOnly();
+    meta.secure = c.SecureAttribute();
+    meta.is_persistent = c.IsPersistent();
+    // Host-only cookies (no Domain attribute) must NEVER be inherited by or
+    // projected to a subdomain.
+    meta.is_host_only = !c.IsDomainCookie();
+    if (c.IsPersistent()) {
+      meta.expires_at_ms = c.ExpiryDate().InMillisecondsSinceUnixEpoch();
+    }
+    meta.is_expired = c.IsExpired(now);
+    out.push_back(std::move(meta));
+  }
+  return out;
+}
+
+int64_t ResolveIdentityIdleTimeoutMs() {
+  constexpr int64_t kDefaultSec = 300;
+  std::string raw;
+  if (const auto* cmd = base::CommandLine::ForCurrentProcess();
+      cmd && cmd->HasSwitch("agent-identity-idle-sec")) {
+    raw = cmd->GetSwitchValueASCII("agent-identity-idle-sec");
+  } else if (const char* env = std::getenv("AGENT_IDENTITY_IDLE_SEC");
+             env && env[0] != '\0') {
+    raw = env;
+  }
+  int64_t sec = 0;
+  if (!raw.empty() && core::ParseIdleThresholdSeconds(raw, &sec) && sec > 0) {
+    return sec * 1000;
+  }
+  return kDefaultSec * 1000;
+}
+
 const char* AuthModeToString(AuthMode mode) {
   switch (mode) {
     case AuthMode::kShared:
       return "shared";
     case AuthMode::kPrivate:
       return "private";
+    case AuthMode::kScoped:
+      return "scoped";
+    case AuthMode::kIdentity:
+      return "identity";
   }
   return "shared";
 }
@@ -348,12 +435,278 @@ const char* ControlStateToString(ControlState state) {
   return "AGENT_RUNNING";
 }
 
+struct AgentSpaceManager::LoadedIdentityEntry {
+  struct PendingRequest {
+    CreateSpaceOptions options;
+    CreateSpaceCallback callback;
+  };
+
+  std::string name;
+  base::FilePath profile_path;
+  std::unique_ptr<Profile> profile;
+  bool initialized = false;
+  bool in_create_call = false;
+  bool sync_ready_pending = false;
+  bool sync_ready_success = false;
+  bool unloading = false;
+  int ref_count = 0;
+  int64_t idle_since_ms = 0;
+  std::vector<PendingRequest> pending_requests;
+};
+
+namespace {
+
+constexpr char kIdentityUnloadSentinelKey[] =
+    "gador_agent_identity_unload_sentinel";
+
+// 挂载于待卸载 Profile 的 SupportsUserData；仅当 ~ProfileImpl -> ~BrowserContext
+// 彻底释放全部 KeyedServices 与 Cookie SQLite 句柄后析构，并通过 PostTask 通知
+// AgentSpaceManager，彻底杜绝销毁窗口内双 Profile 同时挂载同一目录。
+class IdentityUnloadSentinel : public base::SupportsUserData::Data {
+ public:
+  IdentityUnloadSentinel(
+      base::WeakPtr<AgentSpaceManager> manager,
+      std::string identity,
+      base::OnceCallback<void(const std::string&)> on_destroyed)
+      : manager_(std::move(manager)),
+        identity_(std::move(identity)),
+        on_destroyed_(std::move(on_destroyed)) {}
+
+  ~IdentityUnloadSentinel() override {
+    if (!on_destroyed_ || !manager_) {
+      return;
+    }
+    if (base::SequencedTaskRunner::HasCurrentDefault()) {
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE, base::BindOnce(std::move(on_destroyed_), identity_));
+    }
+  }
+
+ private:
+  base::WeakPtr<AgentSpaceManager> manager_;
+  std::string identity_;
+  base::OnceCallback<void(const std::string&)> on_destroyed_;
+};
+
+}  // namespace
+
+class AgentSpaceManager::IdentityProfileDelegate : public Profile::Delegate {
+ public:
+  explicit IdentityProfileDelegate(AgentSpaceManager* manager)
+      : manager_(manager) {}
+  ~IdentityProfileDelegate() override = default;
+
+  void RegisterPath(const base::FilePath& path, const std::string& identity) {
+    path_to_identity_[path] = identity;
+  }
+
+  void UnregisterPath(const base::FilePath& path) {
+    path_to_identity_.erase(path);
+  }
+
+  void OnProfileCreationStarted(Profile* /*profile*/,
+                                Profile::CreateMode /*create_mode*/) override {}
+
+  void OnProfileCreationFinished(Profile* profile,
+                                 Profile::CreateMode /*create_mode*/,
+                                 bool success,
+                                 bool /*is_new_profile*/) override {
+    if (!manager_ || !profile) {
+      return;
+    }
+    auto it = path_to_identity_.find(profile->GetPath());
+    if (it == path_to_identity_.end()) {
+      return;
+    }
+    const std::string identity = it->second;
+    manager_->OnIdentityProfileReady(identity, profile, success);
+  }
+
+ private:
+  raw_ptr<AgentSpaceManager> manager_;
+  std::map<base::FilePath, std::string> path_to_identity_;
+};
+
+// 双保险人工登录交回监听器：
+// 1. 监听目标空间 CookieManager 变更 + 主帧导航离开登录路径，
+//    当 authStatus(domain) 变为 logged_in 且稳定 stable_ms 后自动交回 AI；
+// 2. 顶栏「我已登录，交回 AI」手动按钮兜底调用 CompleteLogin。
+class AgentSpaceManager::LoginHandoffWatcher
+    : public content::WebContentsObserver,
+      public network::mojom::CookieChangeListener {
+ public:
+  LoginHandoffWatcher(AgentSpaceManager* manager,
+                      std::string space_id,
+                      std::string page_id,
+                      std::string domain,
+                      std::string initial_login_url,
+                      std::vector<core::AuthHintRule> auth_hints,
+                      int64_t stable_ms,
+                      content::WebContents* web_contents)
+      : content::WebContentsObserver(web_contents),
+        manager_(manager),
+        space_id_(std::move(space_id)),
+        page_id_(std::move(page_id)),
+        domain_(std::move(domain)),
+        initial_login_url_(std::move(initial_login_url)),
+        auth_hints_(std::move(auth_hints)),
+        stable_ms_(std::clamp<int64_t>(stable_ms, 500, 5000)) {
+    if (auto* cm = ResolveCookieManager()) {
+      cm->AddGlobalChangeListener(cookie_receiver_.BindNewPipeAndPassRemote());
+    }
+  }
+
+  ~LoginHandoffWatcher() override {
+    stable_timer_.Stop();
+    cookie_receiver_.reset();
+    Observe(nullptr);
+  }
+
+  const std::string& page_id() const { return page_id_; }
+  const std::string& domain() const { return domain_; }
+
+  // network::mojom::CookieChangeListener:
+  void OnCookieChange(const net::CookieChangeInfo& change) override {
+    // Host-only aware: a host-only cookie change on a subdomain must never
+    // wake up this domain's login watcher.
+    core::CookieMeta meta;
+    meta.domain = change.cookie.Domain();
+    meta.is_host_only = !change.cookie.IsDomainCookie();
+    if (!core::CookieAppliesToDomain(domain_, meta)) {
+      return;
+    }
+    EvaluateAuthNow(/*from_stability_timer=*/false);
+  }
+
+  // content::WebContentsObserver:
+  void DidFinishNavigation(content::NavigationHandle* handle) override {
+    if (!handle || !handle->IsInPrimaryMainFrame() || !handle->HasCommitted() ||
+        handle->IsErrorPage()) {
+      return;
+    }
+    EvaluateAuthNow(/*from_stability_timer=*/false);
+  }
+
+  void WebContentsDestroyed() override {
+    stable_timer_.Stop();
+    cookie_receiver_.reset();
+    Observe(nullptr);
+  }
+
+ private:
+  network::mojom::CookieManager* ResolveCookieManager() const {
+    if (!manager_) {
+      return nullptr;
+    }
+    Profile* profile = manager_->GetProfileForSpace(space_id_);
+    if (!profile) {
+      return nullptr;
+    }
+    auto* partition = profile->GetDefaultStoragePartition();
+    return partition ? partition->GetCookieManagerForBrowserProcess() : nullptr;
+  }
+
+  void EvaluateAuthNow(bool from_stability_timer) {
+    if (completing_) {
+      return;
+    }
+    if (eval_in_flight_) {
+      pending_reeval_ = true;
+      pending_from_timer_ = pending_from_timer_ || from_stability_timer;
+      return;
+    }
+    auto* cm = ResolveCookieManager();
+    if (!cm) {
+      return;
+    }
+    eval_in_flight_ = true;
+    // A dropped Mojo callback (pipe disconnect / Profile teardown) must still
+    // clear eval_in_flight_ instead of wedging the watcher forever.
+    cm->GetAllCookies(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+        base::BindOnce(&LoginHandoffWatcher::OnCookiesFetched,
+                       weak_factory_.GetWeakPtr(), from_stability_timer),
+        net::CookieList()));
+  }
+
+  // Mirrors KernelState::EvaluateLoginAutoComplete: while the human is still
+  // on a login / 2FA / OAuth path the session must NEVER auto-complete.
+  bool IsStillOnLoginPath() const {
+    if (!core::IsLikelyLoginPath(initial_login_url_)) {
+      return false;
+    }
+    const GURL current =
+        web_contents() ? web_contents()->GetLastCommittedURL() : GURL();
+    if (current.is_empty()) {
+      // Nothing committed yet: still the initial login URL.
+      return true;
+    }
+    return core::IsLikelyLoginPath(current.spec());
+  }
+
+  void OnCookiesFetched(bool from_stability_timer,
+                        const net::CookieList& cookies) {
+    eval_in_flight_ = false;
+    if (completing_ || !manager_) {
+      return;
+    }
+    const auto metas = CanonicalCookiesToMeta(cookies);
+    const auto status =
+        core::EvaluateDomainAuthStatus(domain_, metas, auth_hints_);
+    const bool on_login_path = IsStillOnLoginPath();
+    if (status.status == core::AuthStatusState::kLoggedIn && !on_login_path) {
+      if (from_stability_timer) {
+        completing_ = true;
+        // CompleteLogin 会销毁当前 watcher，此后绝不可访问任何成员。
+        manager_->CompleteLogin(space_id_, "auto",
+                                /*defer_view_destroy=*/false);
+        return;
+      }
+      if (!stable_timer_.IsRunning()) {
+        stable_timer_.Start(
+            FROM_HERE, base::Milliseconds(stable_ms_),
+            base::BindOnce(&LoginHandoffWatcher::EvaluateAuthNow,
+                           weak_factory_.GetWeakPtr(),
+                           /*from_stability_timer=*/true));
+      }
+    } else {
+      // Not logged in yet, or 2FA/OAuth still in progress: never cut the
+      // human's login flow short.
+      stable_timer_.Stop();
+    }
+
+    if (pending_reeval_) {
+      const bool retry_from_timer = pending_from_timer_;
+      pending_reeval_ = false;
+      pending_from_timer_ = false;
+      EvaluateAuthNow(retry_from_timer);
+    }
+  }
+
+  raw_ptr<AgentSpaceManager> manager_;
+  std::string space_id_;
+  std::string page_id_;
+  std::string domain_;
+  std::string initial_login_url_;
+  std::vector<core::AuthHintRule> auth_hints_;
+  int64_t stable_ms_ = 1500;
+  bool completing_ = false;
+  bool eval_in_flight_ = false;
+  bool pending_reeval_ = false;
+  bool pending_from_timer_ = false;
+  mojo::Receiver<network::mojom::CookieChangeListener> cookie_receiver_{this};
+  base::OneShotTimer stable_timer_;
+  base::WeakPtrFactory<LoginHandoffWatcher> weak_factory_{this};
+};
+
 AgentSpaceManager::AgentSpaceManager(Profile* owner_profile)
     : owner_profile_(owner_profile),
       web_contents_delegate_(std::make_unique<AgentWebContentsDelegate>(this)),
+      identity_profile_delegate_(
+          std::make_unique<IdentityProfileDelegate>(this)),
       grants_io_task_runner_(base::ThreadPool::CreateSequencedTaskRunner(
           {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
-           base::TaskShutdownBehavior::BLOCK_SHUTDOWN})) {
+           base::TaskShutdownBehavior::BLOCK_SHUTDOWN})),
+      identity_idle_timeout_ms_(ResolveIdentityIdleTimeoutMs()) {
   // Idle discard and the memory budget stay off until the control plane
   // explicitly configures them.
   lifecycle_config_.discard_enabled = false;
@@ -371,12 +724,19 @@ AgentSpaceManager::AgentSpaceManager(Profile* owner_profile)
       FROM_HERE, base::Seconds(5),
       base::BindRepeating(&AgentSpaceManager::SweepExpiredAgents,
                           base::Unretained(this)));
+  const int64_t sweep_sec =
+      std::clamp<int64_t>(identity_idle_timeout_ms_ / 2000, 1, 30);
+  identity_unload_timer_.Start(
+      FROM_HERE, base::Seconds(sweep_sec),
+      base::BindRepeating(&AgentSpaceManager::SweepIdleIdentities,
+                          base::Unretained(this)));
 }
 
 AgentSpaceManager::~AgentSpaceManager() {
   lease_sweep_timer_.Stop();
   idle_discard_timer_.Stop();
   memory_pressure_timer_.Stop();
+  identity_unload_timer_.Stop();
 }
 
 void AgentSpaceManager::SetEventCallback(EventCallback callback) {
@@ -446,7 +806,9 @@ void AgentSpaceManager::Shutdown() {
   lease_sweep_timer_.Stop();
   idle_discard_timer_.Stop();
   memory_pressure_timer_.Stop();
+  identity_unload_timer_.Stop();
   weak_factory_.InvalidateWeakPtrs();
+  active_logins_.clear();
   agents_.clear();
   pending_navigations_.clear();
   for (auto& [page_id, page] : pages_) {
@@ -467,7 +829,9 @@ void AgentSpaceManager::Shutdown() {
       tunnel->RemoveSpaceScope(id);
     }
     Profile* otr_to_destroy = nullptr;
-    if (space->auth_mode == AuthMode::kPrivate && space->effective_profile &&
+    if ((space->auth_mode == AuthMode::kPrivate ||
+         space->auth_mode == AuthMode::kScoped) &&
+        space->effective_profile &&
         space->effective_profile->IsOffTheRecord()) {
       otr_to_destroy = space->effective_profile;
     }
@@ -479,8 +843,244 @@ void AgentSpaceManager::Shutdown() {
     }
   }
   spaces_.clear();
+  for (auto& [ident_name, entry] : loaded_identities_) {
+    for (auto& pending : entry->pending_requests) {
+      if (pending.callback) {
+        std::move(pending.callback)
+            .Run(KernelOpResult::Error("ERR_INTERNAL",
+                                       "AgentSpaceManager shutting down"),
+                 std::nullopt);
+      }
+    }
+    entry->pending_requests.clear();
+    if (identity_profile_delegate_) {
+      identity_profile_delegate_->UnregisterPath(entry->profile_path);
+    }
+    if (entry->profile) {
+      ProfileDestroyer::DestroyOriginalProfileWhenAppropriate(
+          std::move(entry->profile));
+    }
+  }
+  loaded_identities_.clear();
   profile_keep_alive_.reset();
   keep_alive_.reset();
+}
+
+SpaceSnapshot AgentSpaceManager::BuildSpaceSnapshot(
+    const AgentSpaceRecord& space) const {
+  SpaceSnapshot snap;
+  snap.space_id = space.space_id;
+  snap.name = space.name;
+  snap.auth_mode = space.auth_mode;
+  snap.control_state = space.control_state;
+  snap.egress_policy = space.egress_policy;
+  snap.write_policy = space.write_policy;
+  snap.identity = space.identity;
+  snap.inherit_domains = space.inherit_domains;
+  snap.write_back = space.write_back;
+  return snap;
+}
+
+void AgentSpaceManager::ConfigureRestrictedIdentityPrefs(Profile* profile) {
+  if (!profile) {
+    return;
+  }
+  PrefService* prefs = profile->GetPrefs();
+  if (!prefs) {
+    return;
+  }
+  // 受限持久化身份 Profile：禁用历史记录、Sync、后台常驻与扩展安装。
+  if (prefs->FindPreference(prefs::kSavingBrowserHistoryDisabled)) {
+    prefs->SetBoolean(prefs::kSavingBrowserHistoryDisabled, true);
+  }
+  if (prefs->FindPreference(syncer::prefs::internal::kSyncManaged)) {
+    prefs->SetBoolean(syncer::prefs::internal::kSyncManaged, true);
+  }
+  if (prefs->FindPreference(prefs::kBackgroundModeEnabled)) {
+    prefs->SetBoolean(prefs::kBackgroundModeEnabled, false);
+  }
+  if (prefs->FindPreference(extensions::pref_names::kInstallDenyList)) {
+    base::ListValue deny_all;
+    deny_all.Append("*");
+    prefs->SetList(extensions::pref_names::kInstallDenyList,
+                   std::move(deny_all));
+  }
+}
+
+void AgentSpaceManager::StartIdentityProfileLoad(LoadedIdentityEntry* entry) {
+  if (!entry || !identity_profile_delegate_) {
+    return;
+  }
+  const std::string safe_identity = entry->name;
+  entry->initialized = false;
+  entry->unloading = false;
+  entry->in_create_call = true;
+  entry->sync_ready_pending = false;
+  entry->sync_ready_success = false;
+  identity_profile_delegate_->RegisterPath(entry->profile_path, safe_identity);
+
+  std::unique_ptr<Profile> created = Profile::CreateProfile(
+      entry->profile_path, identity_profile_delegate_.get(),
+      Profile::CreateMode::kAsynchronous);
+
+  // CreateProfile 返回后重新查表并赋值，避免同步回调提前修改或释放 entry。
+  auto it = loaded_identities_.find(safe_identity);
+  if (it == loaded_identities_.end()) {
+    if (created) {
+      ProfileDestroyer::DestroyOriginalProfileWhenAppropriate(
+          std::move(created));
+    }
+    return;
+  }
+  LoadedIdentityEntry* live = it->second.get();
+  live->in_create_call = false;
+  live->profile = std::move(created);
+
+  if (!live->profile) {
+    OnIdentityProfileReady(safe_identity, nullptr, false);
+  } else if (live->sync_ready_pending) {
+    const bool ok = live->sync_ready_success;
+    live->sync_ready_pending = false;
+    OnIdentityProfileReady(safe_identity, live->profile.get(), ok);
+  }
+}
+
+void AgentSpaceManager::OnIdentityProfileReady(const std::string& identity,
+                                               Profile* profile,
+                                               bool success) {
+  const std::string safe_identity = identity;
+  auto it = loaded_identities_.find(safe_identity);
+  if (it == loaded_identities_.end()) {
+    return;
+  }
+  if (it->second->in_create_call) {
+    // 回调发生在 CreateProfile 同步栈内：先暂存结果，等 CreateProfile 返回
+    // 完成 entry->profile 赋值后再统一收口，防止 UAF 或误判空指针。
+    it->second->sync_ready_pending = true;
+    it->second->sync_ready_success = success && (profile != nullptr);
+    return;
+  }
+  auto pending = std::move(it->second->pending_requests);
+  it->second->pending_requests.clear();
+
+  if (!success || !profile) {
+    if (identity_profile_delegate_) {
+      identity_profile_delegate_->UnregisterPath(it->second->profile_path);
+    }
+    auto dead = std::move(it->second);
+    loaded_identities_.erase(it);
+    if (dead && dead->profile) {
+      ProfileDestroyer::DestroyOriginalProfileWhenAppropriate(
+          std::move(dead->profile));
+    }
+    for (auto& req : pending) {
+      if (req.callback) {
+        std::move(req.callback)
+            .Run(KernelOpResult::Error(
+                     "ERR_INTERNAL",
+                     "Failed to initialize named identity profile"),
+                 std::nullopt);
+      }
+    }
+    return;
+  }
+
+  ConfigureRestrictedIdentityPrefs(profile);
+  it->second->initialized = true;
+  it->second->idle_since_ms = 0;
+
+  for (auto& req : pending) {
+    CompleteIdentitySpaceCreation(safe_identity, req.options,
+                                  std::move(req.callback));
+  }
+}
+
+void AgentSpaceManager::OnIdentityProfileDestroyed(const std::string& identity) {
+  const std::string safe_identity = identity;
+  auto it = loaded_identities_.find(safe_identity);
+  if (it == loaded_identities_.end() || !it->second->unloading) {
+    return;
+  }
+  LoadedIdentityEntry* entry = it->second.get();
+  if (entry->pending_requests.empty()) {
+    loaded_identities_.erase(it);
+    return;
+  }
+  // 旧 Profile 已彻底析构（Cookie SQLite 已关闭），现在安全启动新一轮加载。
+  StartIdentityProfileLoad(entry);
+}
+
+void AgentSpaceManager::CompleteIdentitySpaceCreation(
+    const std::string& identity,
+    const CreateSpaceOptions& options,
+    CreateSpaceCallback callback) {
+  auto it = loaded_identities_.find(identity);
+  if (it == loaded_identities_.end() || !it->second->initialized ||
+      !it->second->profile) {
+    std::move(callback).Run(
+        KernelOpResult::Error("ERR_INTERNAL", "Identity profile unavailable"),
+        std::nullopt);
+    return;
+  }
+
+  std::string space_id = "sp_" + std::to_string(next_space_seq_++);
+  auto record = std::make_unique<AgentSpaceRecord>();
+  record->space_id = space_id;
+  record->name = options.name.empty() ? space_id : options.name;
+  record->auth_mode = AuthMode::kIdentity;
+  record->identity = identity;
+  record->write_back = false;
+  record->control_state = ControlState::kAgentRunning;
+  record->egress_policy = core::EgressPolicy::kEnforceExfil;
+  record->write_policy = core::WritePolicy::kFull;
+  record->default_viewport =
+      (options.default_viewport.width() > 0 &&
+       options.default_viewport.height() > 0)
+          ? options.default_viewport
+          : gfx::Size(1280, 800);
+  record->effective_profile = it->second->profile.get();
+
+  it->second->ref_count += 1;
+  it->second->idle_since_ms = 0;
+
+  SpaceSnapshot snap = BuildSpaceSnapshot(*record);
+  spaces_.emplace(space_id, std::move(record));
+  UpdateKeepAlives();
+  std::move(callback).Run(KernelOpResult::Ok(), snap);
+}
+
+void AgentSpaceManager::SweepIdleIdentities() {
+  const int64_t now_ms = MonotonicNowMs();
+  for (auto it = loaded_identities_.begin(); it != loaded_identities_.end();
+       ++it) {
+    LoadedIdentityEntry* entry = it->second.get();
+    if (entry && entry->initialized && !entry->unloading &&
+        entry->ref_count <= 0 && entry->idle_since_ms > 0 &&
+        (now_ms - entry->idle_since_ms) >= identity_idle_timeout_ms_) {
+      const std::string name = entry->name;
+      if (identity_profile_delegate_) {
+        identity_profile_delegate_->UnregisterPath(entry->profile_path);
+      }
+      entry->initialized = false;
+      entry->unloading = true;
+      entry->idle_since_ms = 0;
+      std::unique_ptr<Profile> to_destroy = std::move(entry->profile);
+      if (to_destroy) {
+        LOG(INFO) << "[gador] unloading idle named identity profile: " << name;
+        to_destroy->SetUserData(
+            kIdentityUnloadSentinelKey,
+            std::make_unique<IdentityUnloadSentinel>(
+                weak_factory_.GetWeakPtr(), name,
+                base::BindOnce(&AgentSpaceManager::OnIdentityProfileDestroyed,
+                               weak_factory_.GetWeakPtr())));
+        ProfileDestroyer::DestroyOriginalProfileWhenAppropriate(
+            std::move(to_destroy));
+      } else {
+        OnIdentityProfileDestroyed(name);
+        return;
+      }
+    }
+  }
 }
 
 SpaceSnapshot AgentSpaceManager::CreateSpace(
@@ -494,6 +1094,10 @@ SpaceSnapshot AgentSpaceManager::CreateSpace(
   record->name = name.empty() ? space_id : name;
   record->auth_mode = auth_mode;
   record->control_state = ControlState::kAgentRunning;
+  record->egress_policy = (auth_mode == AuthMode::kShared)
+                              ? core::EgressPolicy::kEnforceExfil
+                              : core::EgressPolicy::kAudit;
+  record->write_policy = core::WritePolicy::kFull;
   record->default_viewport =
       (default_viewport.width() > 0 && default_viewport.height() > 0)
           ? default_viewport
@@ -515,11 +1119,236 @@ SpaceSnapshot AgentSpaceManager::CreateSpace(
     }
   }
 
-  SpaceSnapshot snap{record->space_id, record->name, record->auth_mode,
-                     record->control_state};
+  SpaceSnapshot snap = BuildSpaceSnapshot(*record);
   spaces_.emplace(space_id, std::move(record));
   UpdateKeepAlives();
   return snap;
+}
+
+void AgentSpaceManager::CreateSpaceWithOptions(const CreateSpaceOptions& options,
+                                               CreateSpaceCallback callback) {
+  if (!owner_profile_) {
+    std::move(callback).Run(
+        KernelOpResult::Error("ERR_INTERNAL", "Owner profile unavailable"),
+        std::nullopt);
+    return;
+  }
+
+  CreateSpaceOptions eff = options;
+  if (!eff.identity.empty()) {
+    if (eff.auth_mode == AuthMode::kPrivate ||
+        eff.auth_mode == AuthMode::kScoped) {
+      std::move(callback).Run(
+          KernelOpResult::Error(
+              "ERR_INVALID_PARAMS",
+              "identity cannot be combined with private or scoped authMode"),
+          std::nullopt);
+      return;
+    }
+    std::string id_err;
+    if (!core::ValidateIdentityName(eff.identity, &id_err)) {
+      std::move(callback).Run(
+          KernelOpResult::Error("ERR_INVALID_PARAMS", id_err), std::nullopt);
+      return;
+    }
+    eff.auth_mode = AuthMode::kIdentity;
+  } else if (eff.auth_mode == AuthMode::kIdentity) {
+    std::move(callback).Run(
+        KernelOpResult::Error("ERR_INVALID_PARAMS",
+                              "identity is required when authMode=identity"),
+        std::nullopt);
+    return;
+  }
+
+  if (eff.auth_mode == AuthMode::kShared ||
+      eff.auth_mode == AuthMode::kPrivate) {
+    SpaceSnapshot snap =
+        CreateSpace(eff.name, eff.auth_mode, eff.default_viewport);
+    std::move(callback).Run(KernelOpResult::Ok(), snap);
+    return;
+  }
+
+  if (eff.auth_mode == AuthMode::kIdentity) {
+    auto it = loaded_identities_.find(eff.identity);
+    if (it != loaded_identities_.end()) {
+      if (it->second->initialized && !it->second->unloading &&
+          it->second->profile) {
+        CompleteIdentitySpaceCreation(eff.identity, eff, std::move(callback));
+      } else {
+        // 正在异步初始化或等待旧 Profile 彻底销毁：排队等待，绝不并发挂载。
+        it->second->pending_requests.push_back({eff, std::move(callback)});
+      }
+      return;
+    }
+
+    // 按需在 <user-data-dir>/identities/<name>/ 惰性加载受限持久化 Profile。
+    base::FilePath user_data_dir =
+        owner_profile_->GetOriginalProfile()->GetPath().DirName();
+    base::FilePath identity_path =
+        user_data_dir.AppendASCII("identities").AppendASCII(eff.identity);
+
+    auto entry = std::make_unique<LoadedIdentityEntry>();
+    entry->name = eff.identity;
+    entry->profile_path = identity_path;
+    entry->pending_requests.push_back({eff, std::move(callback)});
+
+    auto* entry_ptr = entry.get();
+    loaded_identities_.emplace(eff.identity, std::move(entry));
+    StartIdentityProfileLoad(entry_ptr);
+    return;
+  }
+
+  // AuthMode::kScoped: 单向只读 Cookie 投影到全新 OTR Profile，严禁回写。
+  if (eff.write_back) {
+    std::move(callback).Run(
+        KernelOpResult::Error(
+            "ERR_INVALID_PARAMS",
+            "writeBack=true is disallowed in scoped mode to protect main "
+            "profile cookies"),
+        std::nullopt);
+    return;
+  }
+  std::vector<std::string> normalized_domains;
+  std::unordered_set<std::string> seen;
+  for (const auto& raw_dom : eff.inherit_domains) {
+    const std::string norm = core::NormalizeDomain(raw_dom);
+    if (norm.empty()) {
+      std::move(callback).Run(
+          KernelOpResult::Error("ERR_INVALID_PARAMS",
+                                "inheritDomains contains an invalid domain"),
+          std::nullopt);
+      return;
+    }
+    if (seen.insert(norm).second) {
+      normalized_domains.push_back(norm);
+    }
+  }
+  if (normalized_domains.empty()) {
+    std::move(callback).Run(
+        KernelOpResult::Error(
+            "ERR_INVALID_PARAMS",
+            "inheritDomains must contain at least one valid domain when "
+            "authMode=scoped"),
+        std::nullopt);
+    return;
+  }
+
+  EnsurePrivacyShieldIncognitoEnabled();
+  std::string space_id = "sp_" + std::to_string(next_space_seq_++);
+  Profile::OTRProfileID otr_id =
+      Profile::OTRProfileID::CreateUnique("AgentScoped");
+  Profile* otr_profile =
+      owner_profile_->GetOriginalProfile()->GetOffTheRecordProfile(
+          otr_id, /*create_if_needed=*/true);
+  if (!otr_profile) {
+    std::move(callback).Run(
+        KernelOpResult::Error("ERR_INTERNAL",
+                              "Failed to create scoped OTR profile"),
+        std::nullopt);
+    return;
+  }
+
+  auto record = std::make_unique<AgentSpaceRecord>();
+  record->space_id = space_id;
+  record->name = eff.name.empty() ? space_id : eff.name;
+  record->auth_mode = AuthMode::kScoped;
+  record->inherit_domains = normalized_domains;
+  record->write_back = false;
+  record->control_state = ControlState::kAgentRunning;
+  record->egress_policy = core::EgressPolicy::kEnforceExfil;
+  record->write_policy = core::WritePolicy::kFull;
+  record->default_viewport =
+      (eff.default_viewport.width() > 0 && eff.default_viewport.height() > 0)
+          ? eff.default_viewport
+          : gfx::Size(1280, 800);
+  record->effective_profile = otr_profile;
+
+  if (auto* tunnel = NetworkTunnelProvider::GetGlobalInstance()) {
+    tunnel->RegisterSpaceContextAlias(space_id, otr_profile->UniqueId());
+  }
+
+  SpaceSnapshot snap = BuildSpaceSnapshot(*record);
+  spaces_.emplace(space_id, std::move(record));
+  UpdateKeepAlives();
+
+  auto* source_cm = owner_profile_->GetOriginalProfile()
+                        ->GetDefaultStoragePartition()
+                        ->GetCookieManagerForBrowserProcess();
+  if (!source_cm) {
+    std::move(callback).Run(KernelOpResult::Ok(), snap);
+    return;
+  }
+
+  source_cm->GetAllCookies(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+      base::BindOnce(
+          [](base::WeakPtr<AgentSpaceManager> self, std::string sid,
+             SpaceSnapshot snapshot, std::vector<std::string> inherit_doms,
+             CreateSpaceCallback done, const net::CookieList& source_cookies) {
+        if (!self) {
+          std::move(done).Run(
+              KernelOpResult::Error("ERR_INTERNAL", "Kernel shutting down"),
+              std::nullopt);
+          return;
+        }
+        auto sit = self->spaces_.find(sid);
+        if (sit == self->spaces_.end() || !sit->second->effective_profile) {
+          std::move(done).Run(
+              KernelOpResult::Error("ERR_SPACE_NOT_FOUND",
+                                    "Space closed during scoped projection"),
+              std::nullopt);
+          return;
+        }
+        auto* target_cm = sit->second->effective_profile
+                              ->GetDefaultStoragePartition()
+                              ->GetCookieManagerForBrowserProcess();
+        if (!target_cm) {
+          std::move(done).Run(KernelOpResult::Ok(), snapshot);
+          return;
+        }
+        const base::Time now = base::Time::Now();
+        std::vector<net::CanonicalCookie> to_copy;
+        for (const auto& c : source_cookies) {
+          if (c.IsExpired(now)) {
+            continue;
+          }
+          // 最小权限：host-only Cookie 只匹配精确域名，绝不投影到子域。
+          core::CookieMeta meta;
+          meta.domain = c.Domain();
+          meta.is_host_only = !c.IsDomainCookie();
+          bool matched = false;
+          for (const auto& dom : inherit_doms) {
+            if (core::CookieAppliesToDomain(dom, meta)) {
+              matched = true;
+              break;
+            }
+          }
+          if (matched) {
+            to_copy.push_back(c);
+          }
+        }
+        if (to_copy.empty()) {
+          std::move(done).Run(KernelOpResult::Ok(), snapshot);
+          return;
+        }
+        base::RepeatingClosure barrier = base::BarrierClosure(
+            to_copy.size(),
+            base::BindOnce(std::move(done), KernelOpResult::Ok(), snapshot));
+        for (const auto& c : to_copy) {
+          GURL source_url = net::cookie_util::SimulatedCookieSource(
+              c, c.SecureAttribute() ? "https" : "http");
+          // A dropped SetCanonicalCookie reply (pipe disconnect / OTR profile
+          // teardown) must still tick the barrier, else space.create hangs.
+          target_cm->SetCanonicalCookie(
+              c, source_url, net::CookieOptions::MakeAllInclusive(),
+              mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+                  base::OnceCallback<void(net::CookieAccessResult)>(
+                      base::IgnoreArgs<net::CookieAccessResult>(barrier)),
+                  net::CookieAccessResult()));
+        }
+      },
+      weak_factory_.GetWeakPtr(), space_id, snap,
+      std::move(normalized_domains), std::move(callback)),
+      net::CookieList()));
 }
 
 KernelOpResult AgentSpaceManager::CloseSpace(const std::string& space_id) {
@@ -528,6 +1357,8 @@ KernelOpResult AgentSpaceManager::CloseSpace(const std::string& space_id) {
   if (it == spaces_.end()) {
     return KernelOpResult::Error("ERR_SPACE_NOT_FOUND", "Space not found");
   }
+
+  CancelLoginWatcher(safe_space_id);
 
   std::vector<std::string> closed_page_ids;
   std::vector<content::WebContents*> native_tabs_to_close;
@@ -571,11 +1402,22 @@ KernelOpResult AgentSpaceManager::CloseSpace(const std::string& space_id) {
   }
 
   Profile* otr_to_destroy = nullptr;
-  if (it->second->auth_mode == AuthMode::kPrivate &&
+  if ((it->second->auth_mode == AuthMode::kPrivate ||
+       it->second->auth_mode == AuthMode::kScoped) &&
       it->second->effective_profile &&
       it->second->effective_profile->IsOffTheRecord()) {
     otr_to_destroy = it->second->effective_profile;
+  } else if (it->second->auth_mode == AuthMode::kIdentity &&
+             !it->second->identity.empty()) {
+    if (auto id_it = loaded_identities_.find(it->second->identity);
+        id_it != loaded_identities_.end()) {
+      id_it->second->ref_count = std::max(0, id_it->second->ref_count - 1);
+      if (id_it->second->ref_count == 0) {
+        id_it->second->idle_since_ms = MonotonicNowMs();
+      }
+    }
   }
+  egress_guard_.ClearSpace(safe_space_id);
   it->second->effective_profile = nullptr;
   spaces_.erase(it);
   if (otr_to_destroy) {
@@ -600,18 +1442,299 @@ std::optional<SpaceSnapshot> AgentSpaceManager::GetSpace(
   if (it == spaces_.end()) {
     return std::nullopt;
   }
-  return SpaceSnapshot{it->second->space_id, it->second->name,
-                       it->second->auth_mode, it->second->control_state};
+  return BuildSpaceSnapshot(*it->second);
 }
 
 std::vector<SpaceSnapshot> AgentSpaceManager::ListSpaces() const {
   std::vector<SpaceSnapshot> out;
   out.reserve(spaces_.size());
   for (const auto& [id, space] : spaces_) {
-    out.push_back(SpaceSnapshot{space->space_id, space->name, space->auth_mode,
-                                space->control_state});
+    out.push_back(BuildSpaceSnapshot(*space));
   }
   return out;
+}
+
+void AgentSpaceManager::EvaluateSpaceAuthStatusAsync(
+    const std::string& space_id,
+    const std::vector<std::string>& domains,
+    const std::vector<core::AuthHintRule>& auth_hints,
+    AuthStatusCallback callback) {
+  auto sit = spaces_.find(space_id);
+  if (sit == spaces_.end() || !sit->second->effective_profile) {
+    std::move(callback).Run(
+        KernelOpResult::Error("ERR_SPACE_NOT_FOUND", "Space not found"), {});
+    return;
+  }
+  auto* cm = sit->second->effective_profile->GetDefaultStoragePartition()
+                 ->GetCookieManagerForBrowserProcess();
+  if (!cm) {
+    std::vector<core::DomainAuthStatus> empty_results;
+    for (const auto& dom : domains) {
+      empty_results.push_back(
+          core::EvaluateDomainAuthStatus(dom, {}, auth_hints));
+    }
+    std::move(callback).Run(KernelOpResult::Ok(), std::move(empty_results));
+    return;
+  }
+  cm->GetAllCookies(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+      base::BindOnce(
+          [](std::vector<std::string> req_domains,
+             std::vector<core::AuthHintRule> hints, AuthStatusCallback done,
+             const net::CookieList& cookies) {
+            const auto metas = CanonicalCookiesToMeta(cookies);
+            std::vector<core::DomainAuthStatus> results;
+            results.reserve(req_domains.size());
+            for (const auto& dom : req_domains) {
+              results.push_back(
+                  core::EvaluateDomainAuthStatus(dom, metas, hints));
+            }
+            std::move(done).Run(KernelOpResult::Ok(), std::move(results));
+          },
+          domains, auth_hints, std::move(callback)),
+      net::CookieList()));
+}
+
+void AgentSpaceManager::ListSpacesWithAuthAsync(
+    const std::vector<std::string>& domains,
+    const std::vector<core::AuthHintRule>& auth_hints,
+    ListSpacesWithAuthCallback callback) {
+  auto spaces = ListSpaces();
+  if (domains.empty() || spaces.empty()) {
+    std::vector<SpaceWithAuthSummary> out;
+    out.reserve(spaces.size());
+    for (auto& sp : spaces) {
+      out.push_back({std::move(sp), {}});
+    }
+    std::move(callback).Run(std::move(out));
+    return;
+  }
+
+  auto results =
+      std::make_shared<std::vector<SpaceWithAuthSummary>>(spaces.size());
+  for (size_t i = 0; i < spaces.size(); ++i) {
+    (*results)[i].space = spaces[i];
+  }
+  base::RepeatingClosure barrier = base::BarrierClosure(
+      spaces.size(),
+      base::BindOnce(
+          [](std::shared_ptr<std::vector<SpaceWithAuthSummary>> res,
+             ListSpacesWithAuthCallback done) {
+            std::move(done).Run(std::move(*res));
+          },
+          results, std::move(callback)));
+
+  for (size_t i = 0; i < spaces.size(); ++i) {
+    EvaluateSpaceAuthStatusAsync(
+        spaces[i].space_id, domains, auth_hints,
+        base::BindOnce(
+            [](std::shared_ptr<std::vector<SpaceWithAuthSummary>> res,
+               size_t idx, base::RepeatingClosure tick, KernelOpResult st,
+               std::vector<core::DomainAuthStatus> statuses) {
+              if (st.ok) {
+                (*res)[idx].auth_statuses = std::move(statuses);
+              }
+              tick.Run();
+            },
+            results, i, barrier));
+  }
+}
+
+void AgentSpaceManager::CancelLoginWatcher(const std::string& space_id) {
+  active_logins_.erase(space_id);
+  for (auto& [pid, page] : pages_) {
+    if (page->space_id == space_id && page->view_window) {
+      page->view_window->ClearLoginBanner();
+    }
+  }
+}
+
+void AgentSpaceManager::ResetLoginSessionForSpace(
+    const std::string& space_id) {
+  auto lit = active_logins_.find(space_id);
+  if (lit == active_logins_.end()) {
+    // No login session: never touch a non-login human takeover.
+    return;
+  }
+  const std::string previous_page_id = lit->second->page_id();
+  active_logins_.erase(lit);
+  for (auto& [pid, page] : pages_) {
+    if (page->space_id == space_id && page->view_window) {
+      page->view_window->ClearLoginBanner();
+    }
+  }
+  if (auto pit = pages_.find(previous_page_id); pit != pages_.end()) {
+    AgentPageRecord* page = pit->second.get();
+    if (page->view_window) {
+      UnmountPageView(page, /*readopt=*/true, /*defer_destroy=*/false);
+    }
+    page->view_attached = false;
+    page->view_interactive = false;
+  }
+  if (auto sit = spaces_.find(space_id); sit != spaces_.end()) {
+    sit->second->control_state = ControlState::kAgentRunning;
+  }
+  SyncGlobalAiTabStates();
+}
+
+void AgentSpaceManager::OnManualLoginCompleteClicked(
+    const std::string& space_id) {
+  // 在按钮点击回调栈中必须 defer_view_destroy=true，避免同步析构正在触发的 Widget。
+  CompleteLogin(space_id, "manual_button", /*defer_view_destroy=*/true);
+}
+
+KernelOpResult AgentSpaceManager::RequestLogin(
+    const std::string& space_id,
+    const std::string& domain,
+    const std::string& login_url,
+    const std::vector<core::AuthHintRule>& auth_hints,
+    int64_t stable_ms,
+    PageSnapshot* out_page,
+    std::string* out_effective_url) {
+  auto sit = spaces_.find(space_id);
+  if (sit == spaces_.end() || !sit->second->effective_profile) {
+    return KernelOpResult::Error("ERR_SPACE_NOT_FOUND", "Space not found");
+  }
+  const std::string norm_domain = core::NormalizeDomain(domain);
+  if (norm_domain.empty()) {
+    return KernelOpResult::Error("ERR_INVALID_PARAMS",
+                                 "domain must be a valid hostname");
+  }
+  const std::string effective_url =
+      login_url.empty() ? ("https://" + norm_domain + "/") : login_url;
+  if (auto sec = core::CheckAgentUrlPolicy(effective_url); !sec.Allowed()) {
+    return KernelOpResult::Error("ERR_DOMAIN_DENIED", sec.message);
+  }
+  // 无头 / 无显示环境直接如实报错，绝不假死也不修改空间状态。
+  if (!PlatformSupportsViewMount()) {
+    return KernelOpResult::Error(
+        "ERR_VIEW_MOUNT_UNAVAILABLE",
+        "View mounting is unavailable on this Ozone platform (headless); "
+        "cannot display interactive login window");
+  }
+
+  // Re-entrant requestLogin for the same space: cleanly drop the previous
+  // login session and unmount its view before creating the new one.
+  ResetLoginSessionForSpace(space_id);
+
+  PageSnapshot page_snap;
+  auto open_st = OpenPageInternal(space_id, effective_url, std::nullopt,
+                                  &page_snap, "", /*allow_user_active=*/true);
+  if (!open_st.ok) {
+    return open_st;
+  }
+
+  ControlState cstate = ControlState::kAgentRunning;
+  // emit_event=false: RequestLogin emits exactly ONE takeover.changed below.
+  auto attach_st = AttachViewInternal(page_snap.page_id, /*interactive=*/true,
+                                      &page_snap, &cstate, /*emit_event=*/false,
+                                      "request_login");
+  if (!attach_st.ok) {
+    // 挂载失败时清理刚打开的临时登录页，保持零状态泄漏。
+    // allow_user_active=true：即使空间已被人类接管也必须回收临时登录页。
+    ClosePageInternal(page_snap.page_id, "", /*is_host=*/true,
+                      /*allow_user_active=*/true);
+    return attach_st;
+  }
+
+  CancelLoginWatcher(space_id);
+
+  auto pit = pages_.find(page_snap.page_id);
+  if (pit != pages_.end()) {
+    if (pit->second->view_window) {
+      pit->second->view_window->SetLoginBanner(
+          norm_domain,
+          base::BindRepeating(&AgentSpaceManager::OnManualLoginCompleteClicked,
+                              weak_factory_.GetWeakPtr(), space_id));
+    }
+    if (content::WebContents* wc = pit->second->effective_web_contents()) {
+      active_logins_[space_id] = std::make_unique<LoginHandoffWatcher>(
+          this, space_id, page_snap.page_id, norm_domain, effective_url,
+          auth_hints, stable_ms, wc);
+    }
+  }
+
+  if (out_page) {
+    *out_page = page_snap;
+  }
+  if (out_effective_url) {
+    *out_effective_url = effective_url;
+  }
+
+  base::DictValue evt;
+  evt.Set("spaceId", space_id);
+  evt.Set("pageId", page_snap.page_id);
+  evt.Set("reason", "request_login");
+  evt.Set("controlState", ControlStateToString(ControlState::kUserActive));
+  EmitEvent("takeover.changed", DictToJson(evt));
+  return KernelOpResult::Ok();
+}
+
+KernelOpResult AgentSpaceManager::CompleteLogin(const std::string& space_id,
+                                                const std::string& trigger,
+                                                bool defer_view_destroy) {
+  // 调用方可能是即将被 active_logins_.erase 析构的 LoginHandoffWatcher（传入其
+  // 成员 space_id_），必须在任何删除前按值拷贝，杜绝 Heap UAF。
+  const std::string safe_space_id = space_id;
+  const std::string safe_trigger = trigger.empty() ? "manual" : trigger;
+  auto sit = spaces_.find(safe_space_id);
+  if (sit == spaces_.end()) {
+    return KernelOpResult::Error("ERR_SPACE_NOT_FOUND", "Space not found");
+  }
+  std::string login_page_id;
+  std::string login_domain;
+  bool had_session = false;
+  if (auto lit = active_logins_.find(safe_space_id);
+      lit != active_logins_.end()) {
+    had_session = true;
+    login_page_id = lit->second->page_id();
+    login_domain = lit->second->domain();
+    active_logins_.erase(lit);
+  }
+
+  const bool was_user_active =
+      sit->second->control_state == ControlState::kUserActive;
+  if (!had_session && !was_user_active) {
+    // 无活跃登录且非 USER_ACTIVE：幂等成功，不发多余事件。
+    return KernelOpResult::Ok();
+  }
+  if (!had_session) {
+    // 安全红线：非登录来源的 USER_ACTIVE 接管绝不允许通过
+    // space.completeLogin 释放（只能走 takeover.release）。
+    return KernelOpResult::Error(
+        "ERR_NO_ACTIVE_LOGIN",
+        "No active login session; refusing to release a non-login USER_ACTIVE "
+        "takeover (use takeover.release)");
+  }
+
+  for (auto& [pid, page] : pages_) {
+    if (page->space_id != safe_space_id) {
+      continue;
+    }
+    if (page->view_window) {
+      page->view_window->ClearLoginBanner();
+      UnmountPageView(page.get(), /*readopt=*/true, defer_view_destroy);
+      page->view_attached = false;
+    }
+  }
+  sit->second->control_state = ControlState::kAgentRunning;
+  SyncGlobalAiTabStates();
+
+  base::DictValue tk_evt;
+  tk_evt.Set("spaceId", safe_space_id);
+  tk_evt.Set("pageId", login_page_id);
+  tk_evt.Set("reason", safe_trigger);
+  tk_evt.Set("controlState", ControlStateToString(ControlState::kAgentRunning));
+  EmitEvent("takeover.changed", DictToJson(tk_evt));
+
+  base::DictValue login_evt;
+  login_evt.Set("spaceId", safe_space_id);
+  login_evt.Set("pageId", login_page_id);
+  login_evt.Set("domain", login_domain);
+  login_evt.Set("trigger", safe_trigger);
+  login_evt.Set("controlState",
+                ControlStateToString(ControlState::kAgentRunning));
+  EmitEvent("space.loginCompleted", DictToJson(login_evt));
+  return KernelOpResult::Ok();
 }
 
 KernelOpResult AgentSpaceManager::OpenPage(const std::string& space_id,
@@ -619,11 +1742,23 @@ KernelOpResult AgentSpaceManager::OpenPage(const std::string& space_id,
                                            std::optional<gfx::Size> viewport,
                                            PageSnapshot* out_page,
                                            const std::string& owner_agent_id) {
+  return OpenPageInternal(space_id, url, std::move(viewport), out_page,
+                          owner_agent_id, /*allow_user_active=*/false);
+}
+
+KernelOpResult AgentSpaceManager::OpenPageInternal(
+    const std::string& space_id,
+    const std::string& url,
+    std::optional<gfx::Size> viewport,
+    PageSnapshot* out_page,
+    const std::string& owner_agent_id,
+    bool allow_user_active) {
   auto sit = spaces_.find(space_id);
   if (sit == spaces_.end() || !sit->second->effective_profile) {
     return KernelOpResult::Error("ERR_SPACE_NOT_FOUND", "Space not found");
   }
-  if (sit->second->control_state == ControlState::kUserActive) {
+  if (!allow_user_active &&
+      sit->second->control_state == ControlState::kUserActive) {
     return KernelOpResult::Error(
         "ERR_HUMAN_IN_CONTROL",
         "Space is currently under USER_ACTIVE human control");
@@ -721,6 +1856,12 @@ content::WebContents* AgentSpaceManager::CapturePopupWebContents(
   if (pit == pages_.end()) {
     return nullptr;
   }
+  if (!target_url.empty() && target_url != "about:blank") {
+    auto sec = core::CheckAgentUrlPolicy(target_url);
+    if (!sec.Allowed()) {
+      return nullptr;
+    }
+  }
   const std::string space_id = pit->second->space_id;
   const gfx::Size viewport = pit->second->viewport;
   auto sit = spaces_.find(space_id);
@@ -745,8 +1886,19 @@ content::WebContents* AgentSpaceManager::CapturePopupWebContents(
   record->viewport = viewport;
   record->web_contents = std::move(new_contents);
   record->offscreen_host = std::move(offscreen_host);
-  record->saved_url = target_url;
+  const bool is_blank_popup = target_url.empty() || target_url == "about:blank";
+  record->saved_url =
+      is_blank_popup ? GetPageUrl(*source_page_id) : target_url;
+  record->url = target_url;
   record->last_activity_ms = MonotonicNowMs();
+  record->assigned_agent_id = pit->second->assigned_agent_id;
+  record->assigned_agent_name = pit->second->assigned_agent_name;
+  std::string popup_dom =
+      core::ExtractRegistrableDomain(core::ExtractUrlHost(target_url));
+  record->locked_domain =
+      popup_dom.empty() ? pit->second->locked_domain : std::move(popup_dom);
+  record->allowed_domains = pit->second->allowed_domains;
+  record->egress_policy_override = pit->second->egress_policy_override;
   pages_.emplace(page_id, std::move(record));
 
   base::DictValue evt;
@@ -771,6 +1923,15 @@ KernelOpResult AgentSpaceManager::ClosePage(
     const std::string& page_id,
     const std::string& caller_agent_id,
     bool is_host) {
+  return ClosePageInternal(page_id, caller_agent_id, is_host,
+                           /*allow_user_active=*/false);
+}
+
+KernelOpResult AgentSpaceManager::ClosePageInternal(
+    const std::string& page_id,
+    const std::string& caller_agent_id,
+    bool is_host,
+    bool allow_user_active) {
   const std::string safe_page_id = page_id;
   auto it = pages_.find(safe_page_id);
   if (it == pages_.end()) {
@@ -783,12 +1944,14 @@ KernelOpResult AgentSpaceManager::ClosePage(
         "Page is exclusively assigned to another AI agent");
   }
   const std::string space_id = it->second->space_id;
-  if (auto sit = spaces_.find(space_id);
-      sit != spaces_.end() &&
-      sit->second->control_state == ControlState::kUserActive) {
-    return KernelOpResult::Error(
-        "ERR_HUMAN_IN_CONTROL",
-        "Space is currently under USER_ACTIVE human control");
+  if (!allow_user_active) {
+    if (auto sit = spaces_.find(space_id);
+        sit != spaces_.end() &&
+        sit->second->control_state == ControlState::kUserActive) {
+      return KernelOpResult::Error(
+          "ERR_HUMAN_IN_CONTROL",
+          "Space is currently under USER_ACTIVE human control");
+    }
   }
   for (auto nit = pending_navigations_.begin();
        nit != pending_navigations_.end();) {
@@ -798,11 +1961,16 @@ KernelOpResult AgentSpaceManager::ClosePage(
       ++nit;
     }
   }
+  if (auto lit = active_logins_.find(space_id);
+      lit != active_logins_.end() && lit->second->page_id() == safe_page_id) {
+    active_logins_.erase(lit);
+  }
   if (page_detach_hook_) {
     page_detach_hook_(safe_page_id);
   }
   auto removed = std::move(it->second);
   pages_.erase(it);
+  egress_guard_.ClearPage(space_id, safe_page_id);
   UnmountPageView(removed.get(), /*readopt=*/false, /*defer_destroy=*/false);
 
   // 关闭空间内最后一个挂载页时，通过统一状态机将 USER_OBSERVING 降回 AGENT_RUNNING。
@@ -925,8 +2093,9 @@ bool AgentSpaceManager::MountPageView(AgentPageRecord* page) {
     return false;
   }
   auto win = AgentViewWindow::Create(
-      sit->second->effective_profile, page->page_id, page->web_contents.get(),
-      page->viewport,
+      owner_profile_ ? owner_profile_->GetOriginalProfile()
+                     : sit->second->effective_profile->GetOriginalProfile(),
+      page->page_id, page->web_contents.get(), page->viewport,
       base::BindRepeating(&AgentSpaceManager::OnViewWindowClosed,
                           weak_factory_.GetWeakPtr(), page->page_id));
   if (!win) {
@@ -962,6 +2131,17 @@ KernelOpResult AgentSpaceManager::AttachView(const std::string& page_id,
                                              bool interactive,
                                              PageSnapshot* out_page,
                                              ControlState* out_state) {
+  return AttachViewInternal(page_id, interactive, out_page, out_state,
+                            /*emit_event=*/true, /*reason=*/"");
+}
+
+KernelOpResult AgentSpaceManager::AttachViewInternal(
+    const std::string& page_id,
+    bool interactive,
+    PageSnapshot* out_page,
+    ControlState* out_state,
+    bool emit_event,
+    const std::string& reason) {
   auto it = pages_.find(page_id);
   if (it == pages_.end()) {
     return KernelOpResult::Error("ERR_PAGE_NOT_FOUND", "Page not found");
@@ -1016,11 +2196,16 @@ KernelOpResult AgentSpaceManager::AttachView(const std::string& page_id,
     *out_state = state;
   }
 
-  base::DictValue evt;
-  evt.Set("spaceId", page->space_id);
-  evt.Set("pageId", page_id);
-  evt.Set("controlState", ControlStateToString(state));
-  EmitEvent("takeover.changed", DictToJson(evt));
+  if (emit_event) {
+    base::DictValue evt;
+    evt.Set("spaceId", page->space_id);
+    evt.Set("pageId", page_id);
+    evt.Set("controlState", ControlStateToString(state));
+    if (!reason.empty()) {
+      evt.Set("reason", reason);
+    }
+    EmitEvent("takeover.changed", DictToJson(evt));
+  }
   return KernelOpResult::Ok();
 }
 
@@ -1124,6 +2309,18 @@ KernelOpResult AgentSpaceManager::RequestTakeover(
   return KernelOpResult::Ok();
 }
 
+KernelOpResult AgentSpaceManager::EnforceSecurityTakeover(
+    const std::string& space_id,
+    const std::string& page_id,
+    const std::string& reason) {
+  auto st = RequestTakeover(space_id, page_id, reason);
+  if (!st.ok && st.error_code != "ERR_SPACE_NOT_FOUND" &&
+      st.error_code != "ERR_PAGE_NOT_FOUND") {
+    return RequestTakeover(space_id, std::nullopt, reason);
+  }
+  return st;
+}
+
 void AgentSpaceManager::OnViewWindowClosed(const std::string& page_id) {
   auto it = pages_.find(page_id);
   if (it == pages_.end()) {
@@ -1134,6 +2331,10 @@ void AgentSpaceManager::OnViewWindowClosed(const std::string& page_id) {
     return;
   }
   const std::string space_id = page->space_id;
+  if (auto lit = active_logins_.find(space_id);
+      lit != active_logins_.end() && lit->second->page_id() == page_id) {
+    active_logins_.erase(lit);
+  }
   UnmountPageView(page, /*readopt=*/true, /*defer_destroy=*/true);
   page->view_attached = false;
 
@@ -1144,12 +2345,37 @@ void AgentSpaceManager::OnViewWindowClosed(const std::string& page_id) {
       break;
     }
   }
+  ControlState prev = ControlState::kAgentRunning;
   ControlState next = ControlState::kAgentRunning;
   if (auto sit = spaces_.find(space_id); sit != spaces_.end()) {
+    prev = sit->second->control_state;
     next = FromCoreControlState(core::ResolveControlStateAfterUnmount(
-        ToCoreControlState(sit->second->control_state), other_mounted,
+        ToCoreControlState(prev), other_mounted,
         core::UnmountReason::kUserClosedWindow));
     sit->second->control_state = next;
+  }
+  if (prev == ControlState::kUserActive &&
+      next == ControlState::kAgentRunning) {
+    for (auto& [pid, p] : pages_) {
+      if (p->space_id != space_id) {
+        continue;
+      }
+      if (content::WebContents* wc = p->effective_web_contents()) {
+        const GURL& committed = wc->GetLastCommittedURL();
+        if (committed.is_valid()) {
+          SyncPageDomainFromCommit(pid, committed.spec());
+        }
+      }
+    }
+    for (auto nit = pending_navigations_.begin();
+         nit != pending_navigations_.end();) {
+      auto pit = pages_.find(nit->second.page_id);
+      if (pit != pages_.end() && pit->second->space_id == space_id) {
+        nit = pending_navigations_.erase(nit);
+      } else {
+        ++nit;
+      }
+    }
   }
   NotePageActivity(page_id);
   SyncGlobalAiTabStates();
@@ -1167,6 +2393,37 @@ KernelOpResult AgentSpaceManager::ReleaseTakeover(const std::string& space_id) {
   if (sit == spaces_.end()) {
     return KernelOpResult::Error("ERR_SPACE_NOT_FOUND", "Space not found");
   }
+  // Hand the space back exactly where the human left it: re-sync every page's
+  // URL / domain lock from its last committed navigation (SSO chains end on a
+  // different domain than the one the AI was locked to).
+  for (auto& [pid, page] : pages_) {
+    if (page->space_id != space_id) {
+      continue;
+    }
+    if (content::WebContents* wc = page->effective_web_contents()) {
+      const GURL& committed = wc->GetLastCommittedURL();
+      if (committed.is_valid()) {
+        SyncPageDomainFromCommit(pid, committed.spec());
+      }
+    }
+  }
+
+  // Drop cross-domain approval requests that went stale while the human was
+  // driving the page; executing them after the handback would replay a
+  // navigation the human has already superseded.
+  for (auto nit = pending_navigations_.begin();
+       nit != pending_navigations_.end();) {
+    auto pit = pages_.find(nit->second.page_id);
+    const bool belongs_to_space =
+        pit != pages_.end() && pit->second->space_id == space_id;
+    if (belongs_to_space) {
+      nit = pending_navigations_.erase(nit);
+    } else {
+      ++nit;
+    }
+  }
+
+  CancelLoginWatcher(space_id);
   sit->second->control_state = ControlState::kAgentRunning;
   SyncGlobalAiTabStates();
 
@@ -1175,6 +2432,37 @@ KernelOpResult AgentSpaceManager::ReleaseTakeover(const std::string& space_id) {
   evt.Set("controlState", ControlStateToString(ControlState::kAgentRunning));
   EmitEvent("takeover.changed", DictToJson(evt));
   return KernelOpResult::Ok();
+}
+
+bool AgentSpaceManager::IsPageInUserActiveSpace(
+    const std::string& page_id) const {
+  auto pit = pages_.find(page_id);
+  if (pit == pages_.end()) {
+    return false;
+  }
+  auto sit = spaces_.find(pit->second->space_id);
+  return sit != spaces_.end() &&
+         sit->second->control_state == ControlState::kUserActive;
+}
+
+void AgentSpaceManager::SyncPageDomainFromCommit(
+    const std::string& page_id,
+    const std::string& committed_url) {
+  auto pit = pages_.find(page_id);
+  if (pit == pages_.end() || committed_url.empty()) {
+    return;
+  }
+  const GURL url(committed_url);
+  if (!url.is_valid()) {
+    return;
+  }
+  AgentPageRecord* page = pit->second.get();
+  page->url = committed_url;
+  const std::string dom = core::ExtractRegistrableDomain(
+      core::ExtractUrlHost(committed_url));
+  if (!dom.empty()) {
+    page->locked_domain = dom;
+  }
 }
 
 void AgentSpaceManager::NotifyDialogOpened(content::WebContents* web_contents,
@@ -1411,6 +2699,7 @@ KernelOpResult AgentSpaceManager::DetachNativeTabByPageId(
   }
   auto removed = std::move(it->second);
   pages_.erase(it);
+  egress_guard_.ClearPage(space_id, safe_page_id);
   UnmountPageView(removed.get(), /*readopt=*/false, /*defer_destroy=*/false);
   removed->native_tab_observer.reset();
   removed->native_tab_wc = nullptr;
@@ -1438,6 +2727,7 @@ void AgentSpaceManager::OnNativeTabDestroyed(const std::string& page_id) {
   }
   auto removed = std::move(it->second);
   pages_.erase(it);
+  egress_guard_.ClearPage(space_id, safe_page_id);
   UnmountPageView(removed.get(), /*readopt=*/false, /*defer_destroy=*/false);
   removed->native_tab_wc = nullptr;
   removed->native_tab_observer.reset();
@@ -1665,39 +2955,57 @@ void AgentSpaceManager::LoadPersistentGrants() {
   grants_io_task_runner_->PostTaskAndReplyWithResult(
       FROM_HERE,
       base::BindOnce(
-          [](base::FilePath grants_path) -> std::vector<std::string> {
-            std::vector<std::string> domains;
+          [](base::FilePath grants_path) -> PersistentGrantsData {
+            PersistentGrantsData data;
             std::string raw;
             if (!base::ReadFileToString(grants_path, &raw)) {
-              return domains;
+              return data;
             }
             auto parsed = base::JSONReader::ReadDict(raw, base::JSON_PARSE_RFC);
             if (!parsed.has_value()) {
-              return domains;
+              return data;
             }
             if (const base::ListValue* doms =
                     parsed->FindList("persistentDomains")) {
               for (const auto& v : *doms) {
                 if (v.is_string() && !v.GetString().empty()) {
-                  domains.push_back(v.GetString());
+                  data.persistent_domains.push_back(v.GetString());
                 }
               }
             }
-            return domains;
+            if (const base::ListValue* doms =
+                    parsed->FindList("globalAllowedDomains")) {
+              for (const auto& v : *doms) {
+                if (v.is_string() && !v.GetString().empty()) {
+                  data.global_allowed_domains.push_back(v.GetString());
+                }
+              }
+            }
+            return data;
           },
           std::move(path)),
       base::BindOnce(&AgentSpaceManager::OnPersistentGrantsLoaded,
                      weak_factory_.GetWeakPtr()));
 }
 
-void AgentSpaceManager::OnPersistentGrantsLoaded(
-    std::vector<std::string> domains) {
-  for (const auto& d : domains) {
+void AgentSpaceManager::OnPersistentGrantsLoaded(PersistentGrantsData data) {
+  for (const auto& d : data.persistent_domains) {
     if (!d.empty() &&
         std::find(persistent_granted_domains_.begin(),
                   persistent_granted_domains_.end(),
                   d) == persistent_granted_domains_.end()) {
       persistent_granted_domains_.push_back(d);
+    }
+  }
+  if (!global_allowed_domains_dirty_) {
+    for (const auto& d : data.global_allowed_domains) {
+      const std::string norm = NormalizeAllowedDomain(d);
+      if (!norm.empty() &&
+          std::find(global_allowed_domains_.begin(),
+                    global_allowed_domains_.end(),
+                    norm) == global_allowed_domains_.end()) {
+        global_allowed_domains_.push_back(norm);
+      }
     }
   }
 }
@@ -1714,6 +3022,11 @@ void AgentSpaceManager::SavePersistentGrants() const {
     doms.Append(d);
   }
   root.Set("persistentDomains", std::move(doms));
+  base::ListValue global_doms;
+  for (const auto& d : global_allowed_domains_) {
+    global_doms.Append(d);
+  }
+  root.Set("globalAllowedDomains", std::move(global_doms));
   auto serialized =
       base::WriteJsonWithOptions(root, base::OPTIONS_PRETTY_PRINT);
   if (!serialized.has_value()) {
@@ -1724,9 +3037,103 @@ void AgentSpaceManager::SavePersistentGrants() const {
       base::BindOnce(
           [](base::FilePath grants_path, std::string payload) {
             base::CreateDirectory(grants_path.DirName());
-            base::WriteFile(grants_path, payload);
+            base::FilePath tmp_path =
+                grants_path.AddExtension(FILE_PATH_LITERAL("tmp"));
+            if (base::WriteFile(tmp_path, payload)) {
+              base::File::Error replace_err = base::File::FILE_OK;
+              if (!base::ReplaceFile(tmp_path, grants_path, &replace_err)) {
+                base::DeleteFile(tmp_path);
+                base::WriteFile(grants_path, payload);
+              }
+            }
           },
           std::move(path), std::move(*serialized)));
+}
+
+// static
+std::string AgentSpaceManager::NormalizeAllowedDomain(
+    const std::string& input) {
+  return core::NormalizeAllowedDomain(input);
+}
+
+std::vector<std::string> AgentSpaceManager::GetGlobalAllowedDomains() const {
+  return global_allowed_domains_;
+}
+
+KernelOpResult AgentSpaceManager::AddGlobalAllowedDomain(
+    const std::string& domain,
+    std::string* out_normalized,
+    bool* out_was_added) {
+  if (out_was_added) {
+    *out_was_added = false;
+  }
+  const std::string norm = NormalizeAllowedDomain(domain);
+  if (out_normalized) {
+    *out_normalized = norm;
+  }
+  if (norm.empty()) {
+    return KernelOpResult::Error(
+        "ERR_INVALID_PARAMS",
+        "domain must be a valid host or http(s)/ws(s) URL");
+  }
+  if (std::find(global_allowed_domains_.begin(),
+                global_allowed_domains_.end(),
+                norm) == global_allowed_domains_.end()) {
+    global_allowed_domains_.push_back(norm);
+    global_allowed_domains_dirty_ = true;
+    if (out_was_added) {
+      *out_was_added = true;
+    }
+    SavePersistentGrants();
+  }
+  return KernelOpResult::Ok();
+}
+
+KernelOpResult AgentSpaceManager::RemoveGlobalAllowedDomain(
+    const std::string& domain,
+    bool* out_removed) {
+  if (out_removed) {
+    *out_removed = false;
+  }
+  const std::string norm = NormalizeAllowedDomain(domain);
+  if (norm.empty()) {
+    return KernelOpResult::Error(
+        "ERR_INVALID_PARAMS",
+        "domain must be a valid host or http(s)/ws(s) URL");
+  }
+  auto it = std::find(global_allowed_domains_.begin(),
+                      global_allowed_domains_.end(), norm);
+  if (it != global_allowed_domains_.end()) {
+    global_allowed_domains_.erase(it);
+    global_allowed_domains_dirty_ = true;
+    if (out_removed) {
+      *out_removed = true;
+    }
+    SavePersistentGrants();
+  }
+  return KernelOpResult::Ok();
+}
+
+KernelOpResult AgentSpaceManager::SetGlobalAllowedDomains(
+    const std::vector<std::string>& domains) {
+  std::vector<std::string> next;
+  next.reserve(domains.size());
+  for (const auto& d : domains) {
+    const std::string norm = NormalizeAllowedDomain(d);
+    if (norm.empty()) {
+      return KernelOpResult::Error(
+          "ERR_INVALID_PARAMS",
+          "domains must be valid hosts or http(s)/ws(s) URLs; invalid entry: " +
+              d);
+    }
+    if (std::find(next.begin(), next.end(), norm) == next.end()) {
+      next.push_back(norm);
+    }
+  }
+  global_allowed_domains_ = std::move(next);
+  global_allowed_domains_dirty_ = true;
+  SavePersistentGrants();
+  return KernelOpResult::Ok();
 }
 
 bool AgentSpaceManager::IsUrlPersistentlyGranted(const std::string& url) const {
@@ -2145,6 +3552,12 @@ KernelOpResult AgentSpaceManager::CheckCrossDomainNavigation(
     return KernelOpResult::Error("ERR_TARGET_OUT_OF_SCOPE",
                                  "Target is not an Agent-owned page");
   }
+  // USER_ACTIVE: the human owns the page, so every navigation (including
+  // renderer-initiated SSO redirects without a user gesture) is natural and
+  // must neither be blocked nor queued for host approval.
+  if (IsPageInUserActiveSpace(page_id)) {
+    return KernelOpResult::Ok();
+  }
   if (is_host || target_url.empty()) {
     return KernelOpResult::Ok();
   }
@@ -2156,7 +3569,9 @@ KernelOpResult AgentSpaceManager::CheckCrossDomainNavigation(
                  ? ("https://" + pit->second->locked_domain)
                  : "");
   if (core::IsSameSiteOrSubdomain(current_ref, target_url,
-                                  pit->second->allowed_domains)) {
+                                  pit->second->allowed_domains) ||
+      core::IsSameSiteOrSubdomain(current_ref, target_url,
+                                  global_allowed_domains_)) {
     return KernelOpResult::Ok();
   }
 
@@ -2219,7 +3634,8 @@ KernelOpResult AgentSpaceManager::ResolveNavigationApproval(
     const std::string& request_id,
     const std::string& decision,
     bool execute_now,
-    PendingNavApprovalInfo* out_resolved) {
+    PendingNavApprovalInfo* out_resolved,
+    bool persist_global) {
   auto it = pending_navigations_.find(request_id);
   if (it == pending_navigations_.end()) {
     return KernelOpResult::Error("ERR_INVALID_PARAMS",
@@ -2232,6 +3648,9 @@ KernelOpResult AgentSpaceManager::ResolveNavigationApproval(
         "decision must be allow_once, allow_domain, or deny");
   }
   PendingNavApprovalInfo req = it->second;
+  // Erase before invoking LoadURLWithParams to avoid iterator invalidation /
+  // UAF if navigation synchronously destroys the page or mutates the map.
+  pending_navigations_.erase(it);
   if (decision == "allow_once" || decision == "allow_domain") {
     if (auto pit = pages_.find(req.page_id); pit != pages_.end()) {
       if (!req.target_domain.empty() &&
@@ -2255,8 +3674,20 @@ KernelOpResult AgentSpaceManager::ResolveNavigationApproval(
         }
       }
     }
+    // allow_domain + persist_global: remember the target domain for every
+    // Agent page (not only this one) and write it to ai-page-grants.json.
+    if (decision == "allow_domain" && persist_global &&
+        !req.target_domain.empty()) {
+      const std::string norm = NormalizeAllowedDomain(req.target_domain);
+      if (!norm.empty() &&
+          std::find(global_allowed_domains_.begin(),
+                    global_allowed_domains_.end(),
+                    norm) == global_allowed_domains_.end()) {
+        global_allowed_domains_.push_back(norm);
+        SavePersistentGrants();
+      }
+    }
   }
-  pending_navigations_.erase(it);
   SyncGlobalAiTabStates();
 
   base::DictValue evt;
@@ -2319,7 +3750,9 @@ std::string AgentSpaceManager::GetPageUrl(const std::string& page_id) const {
   if (it->second->discarded && !it->second->saved_url.empty()) {
     return it->second->saved_url;
   }
-  return "";
+  // No live WebContents: fall back to the last committed URL mirrored while
+  // the human was in control (empty when nothing was ever committed).
+  return it->second->url;
 }
 
 bool AgentSpaceManager::IsPasswordInputFocused(
@@ -2600,9 +4033,419 @@ void AgentSpaceManager::UpdateKeepAlives() {
 }
 
 // static
+AgentSpaceManager* AgentSpaceManager::GetForBrowserContext(
+    content::BrowserContext* context,
+    bool create) {
+  if (!context) {
+    return nullptr;
+  }
+  Profile* profile = Profile::FromBrowserContext(context);
+  if (!profile) {
+    return nullptr;
+  }
+  Profile* original = profile->GetOriginalProfile();
+  if (!original) {
+    return nullptr;
+  }
+  return create ? AgentSpaceManagerFactory::GetForProfile(original)
+                : AgentSpaceManagerFactory::GetForProfileIfExists(original);
+}
+
+KernelOpResult AgentSpaceManager::SetSpaceEgressPolicy(
+    const std::string& space_id,
+    core::EgressPolicy policy) {
+  auto it = spaces_.find(space_id);
+  if (it == spaces_.end()) {
+    return KernelOpResult::Error("ERR_SPACE_NOT_FOUND", "Space not found");
+  }
+  it->second->egress_policy = policy;
+  return KernelOpResult::Ok();
+}
+
+KernelOpResult AgentSpaceManager::SetPageEgressPolicy(
+    const std::string& page_id,
+    std::optional<core::EgressPolicy> policy_override) {
+  auto it = pages_.find(page_id);
+  if (it == pages_.end()) {
+    return KernelOpResult::Error("ERR_PAGE_NOT_FOUND", "Page not found");
+  }
+  it->second->egress_policy_override = policy_override;
+  return KernelOpResult::Ok();
+}
+
+KernelOpResult AgentSpaceManager::SetSpaceWritePolicy(
+    const std::string& space_id,
+    core::WritePolicy policy) {
+  auto it = spaces_.find(space_id);
+  if (it == spaces_.end()) {
+    return KernelOpResult::Error("ERR_SPACE_NOT_FOUND", "Space not found");
+  }
+  it->second->write_policy = policy;
+  return KernelOpResult::Ok();
+}
+
+KernelOpResult AgentSpaceManager::SetSpaceEgressAllowedDomains(
+    const std::string& space_id,
+    const std::vector<std::string>& domains) {
+  auto it = spaces_.find(space_id);
+  if (it == spaces_.end()) {
+    return KernelOpResult::Error("ERR_SPACE_NOT_FOUND", "Space not found");
+  }
+  std::vector<std::string> normalized;
+  for (const auto& raw : domains) {
+    std::string norm = core::NormalizeAllowedDomain(raw);
+    if (norm.empty()) {
+      return KernelOpResult::Error("ERR_INVALID_PARAMS",
+                                   "Invalid allowed domain: " + raw);
+    }
+    if (std::find(normalized.begin(), normalized.end(), norm) ==
+        normalized.end()) {
+      normalized.push_back(std::move(norm));
+    }
+  }
+  it->second->egress_allowed_domains = std::move(normalized);
+  return KernelOpResult::Ok();
+}
+
+KernelOpResult AgentSpaceManager::AddSpaceEgressAllowedDomain(
+    const std::string& space_id,
+    const std::string& domain) {
+  auto it = spaces_.find(space_id);
+  if (it == spaces_.end()) {
+    return KernelOpResult::Error("ERR_SPACE_NOT_FOUND", "Space not found");
+  }
+  std::string norm = core::NormalizeAllowedDomain(domain);
+  if (norm.empty()) {
+    return KernelOpResult::Error("ERR_INVALID_PARAMS",
+                                 "Invalid allowed domain: " + domain);
+  }
+  auto& list = it->second->egress_allowed_domains;
+  if (std::find(list.begin(), list.end(), norm) == list.end()) {
+    list.push_back(std::move(norm));
+  }
+  return KernelOpResult::Ok();
+}
+
+KernelOpResult AgentSpaceManager::RemoveSpaceEgressAllowedDomain(
+    const std::string& space_id,
+    const std::string& domain) {
+  auto it = spaces_.find(space_id);
+  if (it == spaces_.end()) {
+    return KernelOpResult::Error("ERR_SPACE_NOT_FOUND", "Space not found");
+  }
+  std::string norm = core::NormalizeAllowedDomain(domain);
+  if (norm.empty()) {
+    return KernelOpResult::Error("ERR_INVALID_PARAMS",
+                                 "Invalid allowed domain: " + domain);
+  }
+  auto& list = it->second->egress_allowed_domains;
+  list.erase(std::remove(list.begin(), list.end(), norm), list.end());
+  return KernelOpResult::Ok();
+}
+
+KernelOpResult AgentSpaceManager::GetEffectiveEgressPolicy(
+    const std::optional<std::string>& space_id,
+    const std::optional<std::string>& page_id,
+    EffectiveEgressPolicyInfo* out_policy) const {
+  if (!out_policy) {
+    return KernelOpResult::Error("ERR_INVALID_PARAMS",
+                                 "out_policy is required");
+  }
+  EffectiveEgressPolicyInfo res;
+  std::string resolved_space_id = space_id.value_or("");
+  const AgentPageRecord* page_ptr = nullptr;
+  if (page_id.has_value() && !page_id->empty()) {
+    auto pit = pages_.find(*page_id);
+    if (pit == pages_.end()) {
+      return KernelOpResult::Error("ERR_PAGE_NOT_FOUND", "Page not found");
+    }
+    page_ptr = pit->second.get();
+    resolved_space_id = page_ptr->space_id;
+    res.page_id = page_ptr->page_id;
+    res.page_egress_policy_override = page_ptr->egress_policy_override;
+    res.page_allowed_domains = page_ptr->allowed_domains;
+  }
+  if (resolved_space_id.empty()) {
+    return KernelOpResult::Error("ERR_INVALID_PARAMS",
+                                 "spaceId or pageId is required");
+  }
+  auto sit = spaces_.find(resolved_space_id);
+  if (sit == spaces_.end()) {
+    return KernelOpResult::Error("ERR_SPACE_NOT_FOUND", "Space not found");
+  }
+  res.space_id = sit->second->space_id;
+  res.space_egress_policy = sit->second->egress_policy;
+  res.effective_egress_policy =
+      res.page_egress_policy_override.value_or(sit->second->egress_policy);
+  res.write_policy = sit->second->write_policy;
+  res.space_allowed_domains = sit->second->egress_allowed_domains;
+  res.global_allowed_domains = global_allowed_domains_;
+
+  auto append_unique = [&](const std::vector<std::string>& src) {
+    for (const auto& d : src) {
+      if (std::find(res.effective_allowed_domains.begin(),
+                    res.effective_allowed_domains.end(),
+                    d) == res.effective_allowed_domains.end()) {
+        res.effective_allowed_domains.push_back(d);
+      }
+    }
+  };
+  append_unique(res.space_allowed_domains);
+  append_unique(res.page_allowed_domains);
+  append_unique(res.global_allowed_domains);
+  *out_policy = std::move(res);
+  return KernelOpResult::Ok();
+}
+
+core::WritePolicy AgentSpaceManager::GetWritePolicyForPage(
+    const std::string& page_id) const {
+  auto pit = pages_.find(page_id);
+  if (pit == pages_.end()) {
+    return core::WritePolicy::kFull;
+  }
+  auto sit = spaces_.find(pit->second->space_id);
+  if (sit == spaces_.end()) {
+    return core::WritePolicy::kFull;
+  }
+  return sit->second->write_policy;
+}
+
+core::EgressDecision AgentSpaceManager::EvaluateAndRecordEgress(
+    const content::WebContents* web_contents,
+    const std::string& target_url,
+    const std::string& method,
+    core::EgressRequestKind kind,
+    bool is_keepalive,
+    const std::vector<core::EgressHeader>& headers,
+    bool original_method_is_write,
+    bool original_is_keepalive,
+    bool original_had_sensitive_header) {
+  if (!web_contents || pages_.empty()) {
+    return {};
+  }
+  auto page_id = FindPageIdByWebContents(web_contents);
+  if (!page_id.has_value()) {
+    return {};
+  }
+  auto pit = pages_.find(*page_id);
+  if (pit == pages_.end()) {
+    return {};
+  }
+  auto sit = spaces_.find(pit->second->space_id);
+  if (sit == spaces_.end()) {
+    return {};
+  }
+
+  EffectiveEgressPolicyInfo pol;
+  GetEffectiveEgressPolicy(sit->second->space_id, *page_id, &pol);
+
+  std::string page_url = GetPageUrl(*page_id);
+  if ((page_url.empty() || page_url == "about:blank") &&
+      !pit->second->saved_url.empty() &&
+      pit->second->saved_url != "about:blank") {
+    page_url = pit->second->saved_url;
+  }
+
+  core::EgressRequestContext ctx;
+  ctx.space_id = sit->second->space_id;
+  ctx.page_id = *page_id;
+  ctx.page_url = page_url;
+  ctx.target_url = target_url;
+  ctx.method = method;
+  ctx.kind = kind;
+  ctx.is_keepalive = is_keepalive;
+  ctx.is_user_active = (sit->second->control_state == ControlState::kUserActive);
+  ctx.original_method_is_write = original_method_is_write;
+  ctx.original_is_keepalive = original_is_keepalive;
+  ctx.original_had_sensitive_header = original_had_sensitive_header;
+  ctx.egress_policy = pol.effective_egress_policy;
+  ctx.write_policy = pol.write_policy;
+  ctx.allowed_domains = std::move(pol.effective_allowed_domains);
+  ctx.headers = headers;
+  ctx.timestamp_ms =
+      static_cast<int64_t>(base::Time::Now().InMillisecondsSinceUnixEpoch());
+
+  core::EgressDecision decision = egress_guard_.EvaluateAndRecord(ctx);
+  if (decision.RequiresTakeover() &&
+      sit->second->control_state != ControlState::kUserActive) {
+    EnforceSecurityTakeover(sit->second->space_id, *page_id, decision.reason);
+  }
+  return decision;
+}
+
+bool AgentSpaceManager::HasPersonalTabForOrigin(
+    const url::Origin& origin) const {
+  if (origin.opaque() || !owner_profile_ || owner_profile_->IsOffTheRecord()) {
+    return false;
+  }
+  if (!GlobalNativeTabHostHooks().list_native_tabs) {
+    return false;
+  }
+  auto tabs = GlobalNativeTabHostHooks().list_native_tabs.Run(
+      owner_profile_->GetOriginalProfile());
+  for (const auto& tab : tabs) {
+    if (!tab.web_contents || IsAgentOwnedWebContents(tab.web_contents.get())) {
+      continue;
+    }
+    GURL tab_url = tab.web_contents->GetLastCommittedURL();
+    if (!tab_url.is_valid()) {
+      tab_url = tab.web_contents->GetVisibleURL();
+    }
+    if (tab_url.is_valid() &&
+        url::Origin::Create(tab_url).IsSameOriginWith(origin)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+content::WebContents* AgentSpaceManager::FindAgentWebContentsForOrigin(
+    const url::Origin& origin,
+    content::BrowserContext* browser_context) const {
+  if (pages_.empty() || origin.opaque()) {
+    return nullptr;
+  }
+  // 仅当在默认 Profile（非 OTR）运行时才可能存在个人标签页；
+  // 若检测到同 origin 个人标签页，绝不将共享 worker 流量写入 Agent 审计桶。
+  const bool is_otr_context =
+      browser_context && browser_context->IsOffTheRecord();
+  if (!is_otr_context && HasPersonalTabForOrigin(origin)) {
+    return nullptr;
+  }
+  auto policy_rank = [](core::EgressPolicy p) -> int {
+    switch (p) {
+      case core::EgressPolicy::kEnforceStrict:
+        return 3;
+      case core::EgressPolicy::kEnforceExfil:
+        return 2;
+      case core::EgressPolicy::kAudit:
+        return 1;
+    }
+    return 0;
+  };
+  content::WebContents* best_wc = nullptr;
+  int best_rank = -1;
+  for (const auto& [pid, page] : pages_) {
+    if (!page) {
+      continue;
+    }
+    content::WebContents* wc = page->effective_web_contents();
+    if (!wc) {
+      continue;
+    }
+    if (browser_context && wc->GetBrowserContext() != browser_context) {
+      continue;
+    }
+    std::string page_url = GetPageUrl(pid);
+    if ((page_url.empty() || page_url == "about:blank") &&
+        !page->saved_url.empty() && page->saved_url != "about:blank") {
+      page_url = page->saved_url;
+    }
+    const GURL parsed_page_url(page_url);
+    if (!parsed_page_url.is_valid() ||
+        !url::Origin::Create(parsed_page_url).IsSameOriginWith(origin)) {
+      continue;
+    }
+    auto sit = spaces_.find(page->space_id);
+    if (sit == spaces_.end()) {
+      continue;
+    }
+    core::EgressPolicy eff =
+        page->egress_policy_override.value_or(sit->second->egress_policy);
+    int rank = policy_rank(eff);
+    if (rank > best_rank) {
+      best_rank = rank;
+      best_wc = wc;
+    }
+  }
+  return best_wc;
+}
+
+bool AgentSpaceManager::ShouldBlockServiceWorkerForOrigin(
+    content::BrowserContext* browser_context,
+    const GURL& scope,
+    const std::optional<url::Origin>& top_frame_origin) {
+  if (pages_.empty()) {
+    return false;
+  }
+  const url::Origin target_origin =
+      (top_frame_origin.has_value() && !top_frame_origin->opaque())
+          ? *top_frame_origin
+          : url::Origin::Create(scope);
+  const bool is_otr_context =
+      browser_context && browser_context->IsOffTheRecord();
+  if (target_origin.opaque() ||
+      (!is_otr_context && HasPersonalTabForOrigin(target_origin))) {
+    return false;
+  }
+
+  for (const auto& [pid, page] : pages_) {
+    if (!page) {
+      continue;
+    }
+    content::WebContents* wc = page->effective_web_contents();
+    if (browser_context && (!wc || wc->GetBrowserContext() != browser_context)) {
+      continue;
+    }
+    auto sit = spaces_.find(page->space_id);
+    if (sit == spaces_.end()) {
+      continue;
+    }
+    core::EgressPolicy eff =
+        page->egress_policy_override.value_or(sit->second->egress_policy);
+    if (eff != core::EgressPolicy::kEnforceStrict) {
+      continue;
+    }
+    const std::string page_url = GetPageUrl(pid);
+    const GURL parsed_page_url(page_url);
+    if (parsed_page_url.is_valid() &&
+        url::Origin::Create(parsed_page_url).IsSameOriginWith(target_origin)) {
+      core::EgressRequestContext ctx;
+      ctx.space_id = page->space_id;
+      ctx.page_id = pid;
+      ctx.page_url = page_url;
+      ctx.target_url = scope.spec();
+      ctx.method = "GET";
+      ctx.kind = core::EgressRequestKind::kServiceWorker;
+      ctx.is_user_active =
+          (sit->second->control_state == ControlState::kUserActive);
+      ctx.egress_policy = eff;
+      ctx.write_policy = sit->second->write_policy;
+      ctx.timestamp_ms = static_cast<int64_t>(
+          base::Time::Now().InMillisecondsSinceUnixEpoch());
+      auto decision = egress_guard_.EvaluateAndRecord(ctx);
+      if (!decision.Allowed()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::vector<core::EgressPageSummary> AgentSpaceManager::GetEgressSummaries(
+    const std::optional<std::string>& space_id,
+    const std::optional<std::string>& page_id) const {
+  return egress_guard_.GetSummaries(space_id, page_id);
+}
+
+std::vector<core::EgressEventRecord> AgentSpaceManager::GetEgressEvents(
+    const std::optional<std::string>& space_id,
+    const std::optional<std::string>& page_id,
+    size_t limit) const {
+  return egress_guard_.GetEvents(space_id, page_id, limit);
+}
+
+// static
 AgentSpaceManager* AgentSpaceManagerFactory::GetForProfile(Profile* profile) {
   return static_cast<AgentSpaceManager*>(
       GetInstance()->GetServiceForBrowserContext(profile, /*create=*/true));
+}
+
+// static
+AgentSpaceManager* AgentSpaceManagerFactory::GetForProfileIfExists(
+    Profile* profile) {
+  return static_cast<AgentSpaceManager*>(
+      GetInstance()->GetServiceForBrowserContext(profile, /*create=*/false));
 }
 
 // static

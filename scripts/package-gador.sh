@@ -89,7 +89,7 @@ if [ -n "${TMPDIR:-}" ] && [ "${#TMPDIR}" -gt 48 ]; then
   export TMPDIR="/tmp"
 fi
 
-GADOR_DATA_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gador"
+export GADOR_DATA_DIR="${GADOR_DATA_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gador}"
 GADOR_SHELL_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gador-shell"
 mkdir -p "$GADOR_DATA_DIR" "$GADOR_SHELL_DIR"
 
@@ -297,7 +297,9 @@ daemon_mem_flags() {
 # 这样 AI 之后可以按需热挂载出真实窗口；检测不到显示器时回退 headless。
 #   GADOR_DAEMON_DISPLAY=auto（默认） WAYLAND_DISPLAY 已设 → Wayland；
 #                              否则 $XDG_RUNTIME_DIR 里恰好存在一个 wayland-* socket
-#                              （socket 文件，忽略 .lock）→ 导出该 WAYLAND_DISPLAY 并用 Wayland；
+#                              （socket 文件，忽略 .lock）→ 导出该 WAYLAND_DISPLAY 与
+#                              XDG_RUNTIME_DIR 并用 Wayland；XDG_RUNTIME_DIR 未设置时
+#                              回退扫描 /run/user/<uid>（显式设置时只认该值，不回退）；
 #                              否则 DISPLAY 已设 → X11；否则回退 headless（stderr 一行告警）
 #   headless                   与旧行为完全一致
 #   wayland / x11              强制对应平台
@@ -320,7 +322,15 @@ daemon_display_flags() {
     if [ -n "${WAYLAND_DISPLAY:-}" ]; then
       platform="wayland"
     else
-      local runtime="${XDG_RUNTIME_DIR:-}"
+      # XDG_RUNTIME_DIR 完全未设置（精简环境 / 非 systemd --user 会话）时回退到
+      # /run/user/<uid>；只要调用方显式设置了 XDG_RUNTIME_DIR（哪怕是空串或测试用
+      # 临时目录），就只认它，绝不回退，避免误用别的会话的 Wayland socket。
+      local runtime
+      if [ -z "${XDG_RUNTIME_DIR+x}" ]; then
+        runtime="/run/user/$(id -u)"
+      else
+        runtime="${XDG_RUNTIME_DIR}"
+      fi
       local count=0
       local found=""
       local entry
@@ -336,6 +346,7 @@ daemon_display_flags() {
       fi
       if [ "$count" -eq 1 ]; then
         export WAYLAND_DISPLAY="$found"
+        export XDG_RUNTIME_DIR="$runtime"
         platform="wayland"
       elif [ -n "${DISPLAY:-}" ]; then
         platform="x11"
@@ -649,6 +660,9 @@ if [ $# -eq 0 ]; then
 elif [[ "${1:-}" == "--bg" || "${1:-}" == "--monitor" ]]; then
   shift
   exec "$ROOT/bin/gador-bg" "$@"
+elif [[ "${1:-}" == "--promote" ]]; then
+  shift
+  exec node "$ROOT/clients/cli/gador-promote.mjs" --launcher "$SELF" "$@"
 elif [ "${1:-}" = "--desktop" ]; then
   shift
   SOCK="${AGENT_KERNEL_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/gador/ctl.sock}"

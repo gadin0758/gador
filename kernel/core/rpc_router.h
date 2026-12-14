@@ -6,6 +6,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "kernel_state.h"
@@ -44,13 +45,25 @@ class RpcRouter {
   std::vector<std::string> BuildReconnectReplayEvents() const;
 
   // Test/runtime hooks for browser-originated events.
-  void SeedPersonalCookie(const std::string& name, const std::string& value);
+  // Legacy seed hook: the cookie plaintext `value` is deliberately DISCARDED —
+  // kernel state only ever stores CookieMeta (which has no `value` field), so
+  // no RPC surface can leak cookie plaintext. `domain` may be supplied so the
+  // seeded metadata participates in auth-status evaluation.
+  void SeedPersonalCookie(const std::string& name,
+                          const std::string& value,
+                          const std::string& domain = "");
   OpStatus NotifyPopupCaptured(const std::string& source_page_id,
                                const std::string& target_url,
                                PageInfo* out_page = nullptr);
   OpStatus NotifyDialogOpened(const std::string& page_id, OpenDialog dialog);
   OpStatus NotifyTunnelHealth(const std::string& scope, bool healthy);
   OpStatus NotifyViewWindowClosed(const std::string& page_id);
+  EgressDecision NotifyEgressRequestForTest(
+      const std::string& page_id,
+      const std::string& target_url,
+      const std::string& method,
+      EgressRequestKind kind,
+      int64_t timestamp_ms);
 
  private:
   void EmitEvent(const std::string& event_name, const std::string& params_json);
@@ -59,8 +72,6 @@ class RpcRouter {
   KernelState state_;
   EventCallback on_event_;
   RuntimeMode runtime_mode_ = RuntimeMode::kDesktop;
-  std::map<std::string, std::string> personal_cookies_;
-  std::map<std::string, std::map<std::string, std::string>> private_cookies_;
   std::set<uint64_t> latched_agent_conns_;
 };
 

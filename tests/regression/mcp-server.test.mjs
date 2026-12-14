@@ -141,6 +141,7 @@ test("MCP Server E2E Gate: stdio MCP <-> real C++20 POSIX UDS kernel daemon (Too
   assert.ok(toolNames.has("space_create"));
   assert.ok(toolNames.has("page_attach_view"));
   assert.ok(toolNames.has("network_set_tunnel"));
+  assert.ok(toolNames.has("browser_wait_for"));
   assert.ok(toolNames.has("site_example_com_open_homepage"));
 
   // 3. Resources expose SKILL.md so any MCP Agent can self-onboard

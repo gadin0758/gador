@@ -69,6 +69,7 @@ const MCP_PROMPTS = [
 
 export class GadorMcpServer {
   #client;
+  #socketPath = null;
   #sitePlugins;
   #toolMap = new Map();
   #agentName;
@@ -76,6 +77,7 @@ export class GadorMcpServer {
   #leaseTtlMs;
   #autoRegister;
   #heartbeatTimer = null;
+  #registerInFlight = null;
 
   constructor({
     socketPath,
@@ -93,6 +95,7 @@ export class GadorMcpServer {
       `mcp-${process.pid}`;
     this.#leaseTtlMs = leaseTtlMs;
     this.#autoRegister = autoRegister;
+    this.#socketPath = socketPath || null;
     this.#client = new AgentKernelClient({
       socketPath,
       autoReconnect,
@@ -104,6 +107,12 @@ export class GadorMcpServer {
       process.stderr.write(
         `[gador-mcp] Kernel UDS transport error: ${err?.message || err}\n`
       );
+    });
+    // Any daemon restart or promotion invalidates the previous agent lease:
+    // drop the stale agentId so the next tool call (or the promotion's
+    // onAfterPromote hook) re-registers against the fresh kernel.
+    this.#client.on("close", () => {
+      this.#agentId = null;
     });
     this.#sitePlugins = loadSitePlugins(pluginsDir);
 
@@ -117,29 +126,37 @@ export class GadorMcpServer {
 
   async #ensureRegistered() {
     if (!this.#autoRegister) return null;
+    if (this.#registerInFlight) return this.#registerInFlight;
+    this.#registerInFlight = (async () => {
+      try {
+        const reg = await this.#client.registerAgent({
+          agentName: this.#agentName,
+          clientType: "mcp",
+          leaseTtlMs: this.#leaseTtlMs,
+        });
+        if (reg && reg.agentId) {
+          this.#agentId = reg.agentId;
+        }
+        if (!this.#heartbeatTimer) {
+          const intervalMs = Math.max(3000, Math.floor(this.#leaseTtlMs / 3));
+          this.#heartbeatTimer = setInterval(() => {
+            if (!this.#client.connected) return;
+            this.#client.heartbeatAgent(this.#agentId || undefined).catch(() => {
+              // Re-register on next call if kernel restarted
+              this.#ensureRegistered().catch(() => {});
+            });
+          }, intervalMs);
+          this.#heartbeatTimer.unref();
+        }
+        return reg;
+      } catch {
+        return null;
+      }
+    })();
     try {
-      const reg = await this.#client.registerAgent({
-        agentName: this.#agentName,
-        clientType: "mcp",
-        leaseTtlMs: this.#leaseTtlMs,
-      });
-      if (reg && reg.agentId) {
-        this.#agentId = reg.agentId;
-      }
-      if (!this.#heartbeatTimer) {
-        const intervalMs = Math.max(3000, Math.floor(this.#leaseTtlMs / 3));
-        this.#heartbeatTimer = setInterval(() => {
-          if (!this.#client.connected) return;
-          this.#client.heartbeatAgent(this.#agentId || undefined).catch(() => {
-            // Re-register on next call if kernel restarted
-            this.#ensureRegistered().catch(() => {});
-          });
-        }, intervalMs);
-        this.#heartbeatTimer.unref();
-      }
-      return reg;
-    } catch {
-      return null;
+      return await this.#registerInFlight;
+    } finally {
+      this.#registerInFlight = null;
     }
   }
 
@@ -257,7 +274,18 @@ export class GadorMcpServer {
           }
           let payload;
           if (entry.kind === "core") {
-            payload = await entry.def.invoke(this.#client, args);
+            // Tools that can auto-promote a headless daemon (takeover_request,
+            // page_attach_view, sensitive-input interception) need the kernel
+            // socket path to relaunch it and a hook to re-register the agent
+            // lease after the kernel comes back. Two-argument tools ignore it.
+            const toolContext = {
+              socketPath: this.#socketPath || this.#client?.socketPath,
+              onAfterPromote: async () => {
+                this.#agentId = null;
+                await this.#ensureRegistered();
+              },
+            };
+            payload = await entry.def.invoke(this.#client, args, toolContext);
           } else {
             payload = await this.#executeSitePlugin(entry.def, args);
           }
@@ -280,18 +308,21 @@ export class GadorMcpServer {
             isError: false,
           };
         } catch (err) {
+          const errorPayload = {
+            error: err.message,
+            code: err.code || "ERR_INTERNAL",
+          };
+          // Surface structured kernel/promotion fields (promoteBlockedReason,
+          // privateOtrPromoteBlocked, promoted, new spaceId/pageId, ...) so the
+          // Agent can act on them instead of parsing the message string.
+          if (err?.data !== undefined) {
+            errorPayload.data = err.data;
+          }
           return {
             content: [
               {
                 type: "text",
-                text: JSON.stringify(
-                  {
-                    error: err.message,
-                    code: err.code || "ERR_INTERNAL",
-                  },
-                  null,
-                  2
-                ),
+                text: JSON.stringify(errorPayload, null, 2),
               },
             ],
             isError: true,

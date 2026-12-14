@@ -661,9 +661,16 @@ namespace {
 constexpr int kCmdApproveNavOnce = 1001;
 constexpr int kCmdApproveNavDomain = 1002;
 constexpr int kCmdDenyNav = 1003;
+constexpr int kCmdTakeoverAndContinueLogin = 1004;
 constexpr int kCmdTogglePersistent = 1010;
 constexpr int kCmdReclaimAi = 1011;
 constexpr int kCmdOpenOverview = 1012;
+constexpr int kCmdEgressAudit = 1020;
+constexpr int kCmdEgressExfil = 1021;
+constexpr int kCmdEgressStrict = 1022;
+constexpr int kCmdWriteReadOnly = 1030;
+constexpr int kCmdWriteConfirm = 1031;
+constexpr int kCmdWriteFull = 1032;
 constexpr int kCmdAssignAgentBase = 2000;
 }  // namespace
 
@@ -680,18 +687,35 @@ void GadorToolbarControls::OnShowAllocationMenu() {
   alloc_menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
   menu_agent_ids_.clear();
   menu_pending_nav_req_id_.clear();
+  menu_pending_nav_page_id_.clear();
+  menu_active_space_id_.clear();
+  menu_active_page_id_.clear();
+  menu_active_egress_policy_.clear();
+  menu_active_write_policy_.clear();
 
   const auto page_id = manager->FindPageIdByWebContents(wc);
   if (page_id.has_value()) {
+    menu_active_page_id_ = *page_id;
+    EffectiveEgressPolicyInfo pol;
+    if (manager->GetEffectiveEgressPolicy(std::nullopt, *page_id, &pol).ok) {
+      menu_active_space_id_ = pol.space_id;
+      menu_active_egress_policy_ =
+          core::EgressPolicyToString(pol.effective_egress_policy);
+      menu_active_write_policy_ = core::WritePolicyToString(pol.write_policy);
+    }
     const auto pending = manager->ListPendingNavigations(*page_id);
     if (!pending.empty()) {
       menu_pending_nav_req_id_ = pending[0].request_id;
+      menu_pending_nav_page_id_ = pending[0].page_id;
       alloc_menu_model_->AddItem(
           kCmdApproveNavOnce,
           base::UTF8ToUTF16("✓ 允许本次跳转到 " + pending[0].target_domain));
       alloc_menu_model_->AddItem(
           kCmdApproveNavDomain,
           base::UTF8ToUTF16("✓ 始终允许该域名 (" + pending[0].target_domain + ")"));
+      alloc_menu_model_->AddItem(
+          kCmdTakeoverAndContinueLogin,
+          base::UTF8ToUTF16("接管并继续登录 (" + pending[0].target_domain + ")"));
       alloc_menu_model_->AddItem(kCmdDenyNav, u"✕ 拒绝本次跨站跳转");
       alloc_menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
     }
@@ -717,6 +741,20 @@ void GadorToolbarControls::OnShowAllocationMenu() {
   alloc_menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
   alloc_menu_model_->AddCheckItem(kCmdTogglePersistent,
                                   u"设为持续开放（允许 AI 一直使用）");
+  if (!menu_active_space_id_.empty()) {
+    alloc_menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+    alloc_menu_model_->AddCheckItem(kCmdEgressAudit, u"出站策略：仅审计 (audit)");
+    alloc_menu_model_->AddCheckItem(kCmdEgressExfil,
+                                    u"出站策略：防外泄 (enforce_exfil)");
+    alloc_menu_model_->AddCheckItem(kCmdEgressStrict,
+                                    u"出站策略：严格同站 (enforce_strict)");
+    alloc_menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+    alloc_menu_model_->AddCheckItem(kCmdWriteReadOnly,
+                                    u"写策略：只读 (read_only)");
+    alloc_menu_model_->AddCheckItem(kCmdWriteConfirm,
+                                    u"写策略：写前确认 (confirm)");
+    alloc_menu_model_->AddCheckItem(kCmdWriteFull, u"写策略：完整交互 (full)");
+  }
   if (active_tab_is_ai_) {
     alloc_menu_model_->AddItem(kCmdReclaimAi, u"收回 AI（释放控制权）");
   }
@@ -734,6 +772,24 @@ void GadorToolbarControls::OnShowAllocationMenu() {
 bool GadorToolbarControls::IsCommandIdChecked(int command_id) const {
   if (command_id == kCmdTogglePersistent) {
     return active_tab_persistent_;
+  }
+  if (command_id == kCmdEgressAudit) {
+    return menu_active_egress_policy_ == "audit";
+  }
+  if (command_id == kCmdEgressExfil) {
+    return menu_active_egress_policy_ == "enforce_exfil";
+  }
+  if (command_id == kCmdEgressStrict) {
+    return menu_active_egress_policy_ == "enforce_strict";
+  }
+  if (command_id == kCmdWriteReadOnly) {
+    return menu_active_write_policy_ == "read_only";
+  }
+  if (command_id == kCmdWriteConfirm) {
+    return menu_active_write_policy_ == "confirm";
+  }
+  if (command_id == kCmdWriteFull) {
+    return menu_active_write_policy_ == "full";
   }
   return false;
 }
@@ -758,8 +814,47 @@ void GadorToolbarControls::ExecuteCommand(int command_id, int /*event_flags*/) {
   } else if (command_id == kCmdDenyNav && !menu_pending_nav_req_id_.empty()) {
     manager->ResolveNavigationApproval(menu_pending_nav_req_id_, "deny",
                                        /*execute_now=*/false);
+  } else if (command_id == kCmdTakeoverAndContinueLogin &&
+             !menu_pending_nav_req_id_.empty()) {
+    // Hand control to the human first, then let the approved redirect run:
+    // the space is USER_ACTIVE, so the rest of the login/SSO chain is never
+    // intercepted (see AgentSpaceManager::CheckCrossDomainNavigation).
+    // Fail closed: if the space cannot be resolved or the takeover itself
+    // fails, the pending navigation MUST stay blocked. Approving it would let
+    // the redirect run while the Agent still owns the space.
+    bool takeover_ok = false;
+    if (auto space_id =
+            manager->GetSpaceIdForPage(menu_pending_nav_page_id_);
+        space_id.has_value()) {
+      takeover_ok =
+          manager->RequestTakeover(*space_id, menu_pending_nav_page_id_,
+                                   "host_login_takeover")
+              .ok;
+    }
+    if (takeover_ok) {
+      manager->ResolveNavigationApproval(menu_pending_nav_req_id_, "allow_once",
+                                         /*execute_now=*/true);
+    }
   } else if (command_id == kCmdTogglePersistent) {
     manager->SetNativeTabPersistent(wc, !active_tab_persistent_, true, {});
+  } else if (command_id == kCmdEgressAudit && !menu_active_page_id_.empty()) {
+    manager->SetPageEgressPolicy(menu_active_page_id_,
+                                 core::EgressPolicy::kAudit);
+  } else if (command_id == kCmdEgressExfil && !menu_active_page_id_.empty()) {
+    manager->SetPageEgressPolicy(menu_active_page_id_,
+                                 core::EgressPolicy::kEnforceExfil);
+  } else if (command_id == kCmdEgressStrict && !menu_active_page_id_.empty()) {
+    manager->SetPageEgressPolicy(menu_active_page_id_,
+                                 core::EgressPolicy::kEnforceStrict);
+  } else if (command_id == kCmdWriteReadOnly && !menu_active_space_id_.empty()) {
+    manager->SetSpaceWritePolicy(menu_active_space_id_,
+                                 core::WritePolicy::kReadOnly);
+  } else if (command_id == kCmdWriteConfirm && !menu_active_space_id_.empty()) {
+    manager->SetSpaceWritePolicy(menu_active_space_id_,
+                                 core::WritePolicy::kConfirm);
+  } else if (command_id == kCmdWriteFull && !menu_active_space_id_.empty()) {
+    manager->SetSpaceWritePolicy(menu_active_space_id_,
+                                 core::WritePolicy::kFull);
   } else if (command_id == kCmdReclaimAi) {
     manager->DetachNativeTab(wc);
   } else if (command_id == kCmdOpenOverview) {
