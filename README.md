@@ -4,13 +4,25 @@
 
 > **免责声明 / 叠个甲**：本项目主要由 **AI 辅助制作**，**纯粹是为了自己使用而写的小工具**（因为需要一个可以让 AI 介入且顺手的浏览器，但一直没找到自己喜欢的，就干脆基于 Chromium 自己拼了一个）。目前仅提供 **Linux x86_64** 发行包，代码和文档按个人使用习惯编写，不保证适配所有环境，也不提供商业级保障；欢迎参考或按需自改，使用前请自行评估风险。
 
-**AI-Agent 原生 Linux Chromium 浏览器**（基于 Chromium `158.0.8127.36` 内核构建，最新发行版：**`v0.1.1`**）。
+**AI-Agent 原生 Linux Chromium 浏览器**（基于 Chromium `158.0.8127.36` 内核构建，最新发行版：**`v0.1.2`**）。
 
-Gador 将日常桌面浏览与 AI 自动化控制面原生融合，提供**桌面无窗口守护模式（`--agent-daemon`）**、**物理隔离的双态 AgentSpace（`shared` / `private`）**、**密码/支付硬围栏与即时人工接管（`USER_ACTIVE`）**、**原生光效界面（Optical Lightfield）**以及**开箱即用的 Wayland + Fcitx5 中文输入法与 VA-API/HEVC 硬件解码**。
+Gador 将日常桌面浏览与 AI 自动化控制面原生融合，提供**桌面无窗口守护模式（`--agent-daemon`）与按需热晋升（`--promote`）**、**四态物理隔离 AgentSpace（`shared` / `private` / `scoped` / `identity`）**、**出站域名审计/拦截 + `writePolicy` + 账号级/密码/支付硬围栏与即时人工接管（`USER_ACTIVE`）**、**原生光效界面（Optical Lightfield）**以及**开箱即用的 Wayland + Fcitx5 中文输入法与 VA-API/HEVC 硬件解码**。
 
 ---
 
-## `v0.1.1` 更新亮点
+## 最新主线与版本亮点
+
+### 主线最新进展（`main`）
+
+- **安全底座（出站审计/拦截 + `writePolicy` + 账号级三层围栏）**：在 Chromium 浏览器进程网络层（`patches/0012`）接入按页/按空间出站审计与拦截（`audit` / `enforce_exfil` / `enforce_strict`，弹窗自动继承）；提供 `space` 级 `writePolicy`（`read_only` / `confirm` / `full`）CDP + 网络层双保险；对退出登录、删号/删库、改密、提交订单等账号级高危操作实施 URL + 交互语义 + 网络三层拦截并强制切入 `USER_ACTIVE` 人工接管；策略修改仅限宿主机本地 UI/工具栏/`gador-ctl`，MCP 端严格只读。
+- **多账号具名身份与登录态体检**：新增 `identity`（独立持久化具名账号档案，同站工作号/个人号并存）与 `scoped`（按域单向只读 Cookie 投影，严格区分 host-only 与 domain cookie 且禁止写回污染主档案）；提供零 Cookie 明文泄露的 `space.authStatus`、`space.requestLogin`（含 2FA/OAuth 登录路径守卫的自动交回）与宿主专用的 `space.completeLogin`。
+- **高层 MCP 操控与守护热晋升**：新增 `browser_wait_for`（`visible`/`hidden`/`present`/`absent` 四态多元素等待、支持 `AbortSignal` 取消、超时返回结构化结果不抛错）；`browser_snapshot` / `browser_type` / `browser_click` 原生支持同源 `iframe` 表单与 `contenteditable`/`designMode` 富文本编辑器（`iframeSelector >>> innerSelector`）；支持 SSO 跨站登录接管与持久化全局允许域名，以及无窗口守护进程热晋升为可见桌面态（`gador --promote` / `gador-ctl promote`）。
+
+### `v0.1.2` 更新亮点
+
+- **按需视图弹窗与后台控制面板**：无窗守护模式按需热挂载真实 `AgentViewWindow`（纯无头环境如实报错返回 `ERR_VIEW_MOUNT_UNAVAILABLE`），新增内存态隐私偏好策略与 `gador-bg` 后台控制窗口。
+
+### `v0.1.1` 更新亮点
 
 - **重 DOM / 视频站点稳定性根治**：关闭全局 `dcheck_always_on = false` 重编 Chromium 158，彻底消除 Bilibili 等重 DOM 站点因 `EXPENSIVE_DCHECKS`（如 `inline_node.cc:2299` 1px 浮点舍入差）触发的渲染进程 `SIGSEGV` 崩溃与排版性能拖累；打包脚本 `scripts/package-gador.sh` 新增 `-DDCHECK_ALWAYS_ON=1` 自动拦截守卫。
 - **Wayland 中文输入法（Fcitx5）与后台稳定性**：修复 `text-input-v3` 死锁补丁（`patches/0009`）与 Wayland 后台/遮挡窗口超过 60 帧时的 Presentation Callback 缓冲区溢出补丁（`patches/0008`）；桌面启动器自动注入 `--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3`。
@@ -23,7 +35,7 @@ Gador 将日常桌面浏览与 AI 自动化控制面原生融合，提供**桌�
 | 文档 | 内容说明 |
 | :--- | :--- |
 | [使用说明文档（User Guide）](docs/user-guide.md) | 发行包/源码安装、启动形态、Wayland IME、桌面设置项、模块驱动的自定义设置权限、AI 客户端接入与常见排障 |
-| [完整接口文档（API Reference）](docs/api-reference.md) | UDS 0600 二进制协议、21 个内核 RPC、7 类事件、11 个错误码、MCP Server、本机 HTTP API、CLI 与 SDK 全量参考 |
+| [完整接口文档（API Reference）](docs/api-reference.md) | UDS 0600 二进制协议、44 个内核 RPC、12 类事件、22 个错误码、MCP Server、本机 HTTP API、CLI 与 SDK 全量参考 |
 | [模块设计与整合指南（Module Architecture）](docs/module-architecture.md) | 独立可插拔模块架构、清单规范、互斥槽位、轻量 `bubblewrap` 沙箱与按模块动态授权自定义设置机制 |
 | [自定义模块开发与签名指南（Module Developer Guide）](docs/module-developer-guide.md) | 明文模块制作脚手架（`gador-mod init`）、自定义设置权限声明（`settingsSchema`）、仅敏感资料 AES-256-GCM 加密密库、自定义 Ed25519 密钥签发与统一验证教程 |
 | [开发规范（Development Guide）](docs/development-guide.md) | 洁净室开发原则、Skill-First 同步规范、C++20/Node/TrustedTypes 编码红线、增量构建打包与高危回归门禁 |
@@ -38,12 +50,12 @@ Gador 将日常桌面浏览与 AI 自动化控制面原生融合，提供**桌�
 
 **方式 A：直接安装 GitHub Release 预编译发行包（推荐，Linux x86_64）**
 
-从 [Releases (`v0.1.1`)](https://github.com/gadin0758/gador/releases/tag/v0.1.1) 下载 `gador-v0.1.1-linux-x86_64.tar.xz` 与 `SHA256SUMS.txt`：
+从 [Releases (`v0.1.2`)](https://github.com/gadin0758/gador/releases/tag/v0.1.2) 下载 `gador-v0.1.2-linux-x86_64.tar.xz` 与 `SHA256SUMS.txt`：
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-tar -xJf gador-v0.1.1-linux-x86_64.tar.xz
-cd gador-v0.1.1-linux-x86_64 && ./install.sh
+tar -xJf gador-v0.1.2-linux-x86_64.tar.xz
+cd gador-v0.1.2-linux-x86_64 && ./install.sh
 ```
 
 **方式 B：从本仓库增量打包并本机安装**
@@ -56,6 +68,8 @@ npm run install:local
 安装完成后提供以下命令：
 - `gador` — 默认以桌面无窗口守护模式（`--agent-daemon`）常驻后台
 - `gador --desktop` — 启动原生桌面浏览器（单层原生 UI + AI 光效 + Wayland IME + 4 引擎新标签页）
+- `gador --promote` — 将运行中的无窗口守护进程热晋升为可挂载真实窗口的桌面运行态
+- `gador-bg` — 打开轻量后台控制窗口管理守护进程与空间状态
 - `gador-ui` — 独立启动本机控制面桥接服务（`http://127.0.0.1:43118`）
 - `gador-mcp` — 标准 stdio MCP Server（自动接入 Claude Code / Codex / Cursor / Antigravity）
 - `gador-ctl` — 零依赖内核命令行控制工具
