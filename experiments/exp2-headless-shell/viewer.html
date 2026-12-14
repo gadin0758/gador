@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gador Exp-2 Lightweight Viewer Shell</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #090d16;
+      color: #e2e8f0;
+      font-family: system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+    }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      background: #111827;
+      border-bottom: 1px solid #1f2937;
+      font-size: 13px;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .stats {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-variant-numeric: tabular-nums;
+      flex-wrap: wrap;
+    }
+    .badge {
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      background: #065f46;
+      color: #a7f3d0;
+    }
+    .badge.locked {
+      background: #92400e;
+      color: #fde68a;
+    }
+    .badge.closed {
+      background: #7f1d1d;
+      color: #fecaca;
+    }
+    #status-msg {
+      font-size: 12px;
+      color: #fca5a5;
+      max-width: 420px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    #detach-btn {
+      padding: 6px 14px;
+      border-radius: 6px;
+      border: 1px solid #ef4444;
+      background: #991b1b;
+      color: #fef2f2;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #detach-btn:hover {
+      background: #b91c1c;
+    }
+    .stage {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 12px;
+      position: relative;
+    }
+    #viewport {
+      max-width: 100%;
+      max-height: calc(100vh - 72px);
+      border: 1px solid #334155;
+      border-radius: 6px;
+      background: #0f172a;
+      outline: none;
+      cursor: default;
+    }
+    /* 隐藏但可聚焦的输入代理，用于捕获浏览器 IME 组合输入 (compositionend) */
+    #ime-input {
+      position: fixed;
+      left: 12px;
+      bottom: 12px;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <div class="stats">
+      <span id="conn-badge" class="badge">Connecting...</span>
+      <span>Frames: <strong id="frame-count">0</strong></span>
+      <span>FPS: <strong id="fps-val">0.0</strong></span>
+      <span>Viewport: <strong id="res-val">-</strong></span>
+      <span>Input RTT: <strong id="rtt-val">-</strong></span>
+      <span id="status-msg" role="status"></span>
+    </div>
+    <button id="detach-btn" type="button">Detach &amp; Exit Shell</button>
+  </div>
+
+  <div class="stage">
+    <canvas id="viewport" width="1280" height="800" tabindex="0"></canvas>
+    <input id="ime-input" type="text" autocomplete="off" />
+  </div>
+
+  <script>
+    const canvas = document.getElementById("viewport");
+    const ctx = canvas.getContext("2d");
+    const imeInput = document.getElementById("ime-input");
+    const connBadge = document.getElementById("conn-badge");
+    const frameCountEl = document.getElementById("frame-count");
+    const fpsEl = document.getElementById("fps-val");
+    const resEl = document.getElementById("res-val");
+    const rttEl = document.getElementById("rtt-val");
+    const statusMsgEl = document.getElementById("status-msg");
+    const detachBtn = document.getElementById("detach-btn");
+
+    const viewerToken = new URLSearchParams(window.location.search).get("token") || "";
+
+    let remoteWidth = 1280;
+    let remoteHeight = 800;
+    let framesTotal = 0;
+    let frameTimestamps = [];
+    let isComposing = false;
+    let lastMoveSentAt = 0;
+    let activeButtons = 0;
+
+    // 单槽位解码状态，保证高帧率下不堆积 Image 对象且不乱序绘制
+    let latestFrame = null;
+    let decoding = false;
+    let lastDrawnSeq = 0;
+
+    function setBadge(text, stateClass) {
+      connBadge.textContent = text;
+      connBadge.classList.remove("closed", "locked");
+      if (stateClass) {
+        connBadge.classList.add(stateClass);
+      }
+    }
+
+    function setStatusMessage(msg) {
+      statusMsgEl.textContent = msg || "";
+    }
+
+    function modifiersFromEvent(e) {
+      let m = 0;
+      if (e.altKey) m |= 1;
+      if (e.ctrlKey) m |= 2;
+      if (e.metaKey) m |= 4;
+      if (e.shiftKey) m |= 8;
+      return m;
+    }
+
+    function buttonName(btn) {
+      if (btn === 1) return "middle";
+      if (btn === 2) return "right";
+      return "left";
+    }
+
+    function toRemoteCoords(e) {
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = remoteWidth / Math.max(1, rect.width);
+      const scaleY = remoteHeight / Math.max(1, rect.height);
+      return {
+        x: Math.round((e.clientX - rect.left) * scaleX),
+        y: Math.round((e.clientY - rect.top) * scaleY),
+      };
+    }
+
+    function decodeImage(src) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = (err) => reject(err);
+        img.src = src;
+      });
+    }
+
+    async function drainDecodeLoop() {
+      if (decoding) return;
+      decoding = true;
+      try {
+        while (latestFrame) {
+          const frame = latestFrame;
+          latestFrame = null;
+          if (typeof frame.seq === "number" && frame.seq <= lastDrawnSeq) {
+            continue;
+          }
+          if (frame.metadata && frame.metadata.deviceWidth && frame.metadata.deviceHeight) {
+            remoteWidth = frame.metadata.deviceWidth;
+            remoteHeight = frame.metadata.deviceHeight;
+            if (canvas.width !== remoteWidth || canvas.height !== remoteHeight) {
+              canvas.width = remoteWidth;
+              canvas.height = remoteHeight;
+            }
+            resEl.textContent = remoteWidth + "x" + remoteHeight;
+          }
+          try {
+            const img = await decodeImage("data:image/jpeg;base64," + frame.data);
+            if (typeof frame.seq === "number" && frame.seq <= lastDrawnSeq) {
+              continue;
+            }
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            if (typeof frame.seq === "number") {
+              lastDrawnSeq = frame.seq;
+            }
+          } catch {}
+        }
+      } finally {
+        decoding = false;
+      }
+    }
+
+    async function sendInput(payload) {
+      try {
+        const res = await fetch("/input", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Viewer-Token": viewerToken,
+          },
+          body: JSON.stringify(payload),
+        });
+        let data = null;
+        try {
+          data = await res.json();
+        } catch {}
+
+        if (!res.ok) {
+          const code = (data && data.code) || ("HTTP_" + res.status);
+          const msg = (data && data.error) || res.statusText || "Input rejected";
+          if (res.status === 423) {
+            setBadge("Locked (" + code + ")", "locked");
+            setStatusMessage("安全围栏已锁定: " + msg);
+          } else {
+            setStatusMessage("输入失败 (" + res.status + " " + code + "): " + msg);
+          }
+          return;
+        }
+
+        if (data && typeof data.rttMs === "number") {
+          rttEl.textContent = data.rttMs.toFixed(1) + " ms";
+        }
+        setStatusMessage("");
+      } catch (err) {
+        setStatusMessage("网络错误: " + String(err && err.message ? err.message : err));
+      }
+    }
+
+    const es = new EventSource("/stream?token=" + encodeURIComponent(viewerToken));
+    es.onopen = () => {
+      setBadge("Streaming (AGENT_RUNNING)", "");
+      setStatusMessage("");
+    };
+    es.onerror = () => {
+      setBadge("Disconnected", "closed");
+    };
+    es.addEventListener("guard", (ev) => {
+      try {
+        const info = JSON.parse(ev.data);
+        setBadge("Locked (" + (info.code || "GUARD") + ")", "locked");
+        setStatusMessage("安全围栏拦截: " + (info.message || "Requires human takeover"));
+      } catch {}
+    });
+    es.addEventListener("switched", (ev) => {
+      try {
+        const info = JSON.parse(ev.data);
+        setStatusMessage("已切换页面: " + (info.pageId || ""));
+      } catch {}
+    });
+    es.addEventListener("terminated", (ev) => {
+      try {
+        const info = JSON.parse(ev.data);
+        setBadge("Terminated", "closed");
+        setStatusMessage("内核连接已断开: " + (info.reason || ""));
+      } catch {}
+      es.close();
+    });
+    es.onmessage = (ev) => {
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (typeof msg.seq === "number" && msg.seq <= lastDrawnSeq) {
+        return;
+      }
+      framesTotal += 1;
+      frameCountEl.textContent = String(framesTotal);
+
+      const now = performance.now();
+      frameTimestamps.push(now);
+      while (frameTimestamps.length > 0 && now - frameTimestamps[0] > 1000) {
+        frameTimestamps.shift();
+      }
+      fpsEl.textContent = frameTimestamps.length.toFixed(1);
+
+      latestFrame = msg;
+      void drainDecodeLoop();
+    };
+
+    window.addEventListener("beforeunload", () => {
+      es.close();
+    });
+
+    canvas.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      imeInput.focus();
+      activeButtons = e.buttons;
+      const pt = toRemoteCoords(e);
+      void sendInput({
+        type: "mouse",
+        action: "down",
+        x: pt.x,
+        y: pt.y,
+        button: buttonName(e.button),
+        buttons: e.buttons,
+        clickCount: e.detail || 1,
+        modifiers: modifiersFromEvent(e),
+      });
+    });
+
+    canvas.addEventListener("mouseup", (e) => {
+      e.preventDefault();
+      activeButtons = e.buttons;
+      const pt = toRemoteCoords(e);
+      void sendInput({
+        type: "mouse",
+        action: "up",
+        x: pt.x,
+        y: pt.y,
+        button: buttonName(e.button),
+        buttons: e.buttons,
+        clickCount: e.detail || 1,
+        modifiers: modifiersFromEvent(e),
+      });
+    });
+
+    canvas.addEventListener("mousemove", (e) => {
+      const now = performance.now();
+      if (now - lastMoveSentAt < 25) return;
+      lastMoveSentAt = now;
+      const pt = toRemoteCoords(e);
+      void sendInput({
+        type: "mouse",
+        action: "move",
+        x: pt.x,
+        y: pt.y,
+        buttons: activeButtons,
+        modifiers: modifiersFromEvent(e),
+      });
+    });
+
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    canvas.addEventListener(
+      "wheel",
+      (e) => {
+        e.preventDefault();
+        const pt = toRemoteCoords(e);
+        void sendInput({
+          type: "wheel",
+          x: pt.x,
+          y: pt.y,
+          deltaX: e.deltaX,
+          deltaY: e.deltaY,
+          modifiers: modifiersFromEvent(e),
+        });
+      },
+      { passive: false }
+    );
+
+    imeInput.addEventListener("compositionstart", () => {
+      isComposing = true;
+    });
+    imeInput.addEventListener("compositionend", (e) => {
+      isComposing = false;
+      if (e.data) {
+        void sendInput({ type: "text", text: e.data });
+      }
+      imeInput.value = "";
+    });
+
+    imeInput.addEventListener("keydown", (e) => {
+      if (isComposing || e.isComposing || e.keyCode === 229) return;
+      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        void sendInput({ type: "text", text: e.key });
+        imeInput.value = "";
+        return;
+      }
+      e.preventDefault();
+      void sendInput({
+        type: "key",
+        eventType: "rawKeyDown",
+        key: e.key,
+        code: e.code,
+        windowsVirtualKeyCode: e.keyCode,
+        nativeVirtualKeyCode: e.keyCode,
+        modifiers: modifiersFromEvent(e),
+      });
+    });
+
+    imeInput.addEventListener("keyup", (e) => {
+      if (isComposing || e.isComposing || e.keyCode === 229) return;
+      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) return;
+      e.preventDefault();
+      void sendInput({
+        type: "key",
+        eventType: "keyUp",
+        key: e.key,
+        code: e.code,
+        windowsVirtualKeyCode: e.keyCode,
+        nativeVirtualKeyCode: e.keyCode,
+        modifiers: modifiersFromEvent(e),
+      });
+    });
+
+    detachBtn.addEventListener("click", async () => {
+      es.close();
+      setBadge("Detached (Shell Exited)", "closed");
+      try {
+        const res = await fetch("/detach", {
+          method: "POST",
+          headers: { "X-Viewer-Token": viewerToken },
+        });
+        if (!res.ok) {
+          setStatusMessage("Detach 返回 HTTP " + res.status);
+        }
+      } catch (err) {
+        setStatusMessage("Detach 异常: " + String(err && err.message ? err.message : err));
+      }
+    });
+  </script>
+</body>
+</html>
