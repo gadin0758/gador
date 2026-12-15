@@ -254,6 +254,8 @@ def _run_gui(data_dir: str, socket_path: str, start_in_tray: bool) -> int:
             self.busy = False
             self.confirm_open = False
             self.refresh_in_flight = False
+            self.quit_pending = False
+            self.active_action_thread: threading.Thread | None = None
             self.timer_id: int | None = None
             self.tray_active = False
             self.indicator = None
@@ -302,7 +304,7 @@ def _run_gui(data_dir: str, socket_path: str, start_in_tray: bool) -> int:
             self._trigger_refresh()
 
         def _on_terminate_signal(self) -> bool:
-            Gtk.main_quit()
+            self._request_quit()
             return False
 
         def _build_ui(self) -> None:
@@ -436,7 +438,7 @@ def _run_gui(data_dir: str, socket_path: str, start_in_tray: bool) -> int:
 
             menu.append(Gtk.SeparatorMenuItem())
             item_quit = Gtk.MenuItem(label="退出后台面板")
-            item_quit.connect("activate", lambda *_: Gtk.main_quit())
+            item_quit.connect("activate", lambda *_: self._request_quit())
             menu.append(item_quit)
 
             menu.show_all()
@@ -465,13 +467,22 @@ def _run_gui(data_dir: str, socket_path: str, start_in_tray: bool) -> int:
             self._reschedule_timer(3000)
             self._trigger_refresh()
 
+        def _request_quit(self) -> None:
+            # 若后台正在执行停止/重启 Gador 操作，先隐藏窗口并等操作彻底完成后再退出，
+            # 防止半途截断 stop_gador 留下半关闭/卡死的 Gador 进程与残留锁。
+            if self.busy:
+                self.quit_pending = True
+                self.window.hide()
+                return
+            Gtk.main_quit()
+
         def _hide_or_quit(self) -> bool:
             if self.tray_active:
                 self.window.hide()
                 self._reschedule_timer(10000)
                 return True
-            Gtk.main_quit()
-            return False
+            self._request_quit()
+            return True
 
         def _on_delete_event(self, *_args: Any) -> bool:
             return self._hide_or_quit()
@@ -577,10 +588,16 @@ def _run_gui(data_dir: str, socket_path: str, start_in_tray: bool) -> int:
                     msg = f"操作失败：{exc}"
                 GLib.idle_add(self._finish_action, msg)
 
-            threading.Thread(target=worker, daemon=True).start()
+            t = threading.Thread(target=worker, daemon=False)
+            self.active_action_thread = t
+            t.start()
 
         def _finish_action(self, message: str) -> bool:
+            self.active_action_thread = None
             self._set_busy(False, message)
+            if self.quit_pending:
+                Gtk.main_quit()
+                return False
             self._trigger_refresh()
             return False
 
@@ -650,10 +667,13 @@ def _run_gui(data_dir: str, socket_path: str, start_in_tray: bool) -> int:
 
             self._run_background_action("正在启动/重启后台守护…", action)
 
-    GadorBgApp()
+    app = GadorBgApp()
     try:
         Gtk.main()
     finally:
+        t = app.active_action_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=8.0)
         try:
             os.close(lock_fd)
         except OSError:

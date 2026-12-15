@@ -133,14 +133,51 @@ supersede_headless_daemon() {
       ''|*[!0-9]*) lock_pid="" ;;
     esac
   fi
+
+  # 1) 死锁/无效 PID：直接清理残留 Singleton* 与失效 UDS 套接字
+  if [ -L "$lock_link" ] && { [ -z "$lock_pid" ] || ! kill -0 "$lock_pid" 2>/dev/null; }; then
+    rm -f "$lock_link" "$data_dir/SingletonSocket" "$data_dir/SingletonCookie" 2>/dev/null || true
+    if [ -S "$sock_path" ]; then
+      rm -f "$sock_path" 2>/dev/null || true
+    fi
+    return 0
+  fi
+
   if [ -n "$lock_pid" ] && [ -r "/proc/$lock_pid/cmdline" ]; then
-    local cmdline
+    local cmdline should_supersede=0
     cmdline="$(tr '\0' ' ' < "/proc/$lock_pid/cmdline" 2>/dev/null || true)"
     case "$cmdline" in
       *--ozone-platform=headless*|*--agent-daemon*)
-        # A windowless/headless daemon holds this profile's SingletonLock and
-        # cannot open visible Wayland/X11 windows. Gracefully stop it so the
-        # desktop browser takes over cleanly (MCP clients auto-reconnect).
+        # 无窗口守护进程占着 SingletonLock，无法打开可见窗口，需优雅接管
+        should_supersede=1
+        ;;
+      *gador-bin*)
+        # 若旧桌面进程对应的二进制已被覆盖升级（deleted），或 UDS 控制面已卡死无响应，
+        # 继续走 SingletonSocket 转发会导致新窗口永久呼不出/卡死；此时强制清理接管。
+        local exe_target=""
+        exe_target="$(readlink "/proc/$lock_pid/exe" 2>/dev/null || true)"
+        case "$exe_target" in
+          *" (deleted)")
+            should_supersede=1
+            ;;
+        esac
+        if [ "$should_supersede" -eq 0 ] && [ -f "$ROOT/clients/tray/gador_process.py" ] && command -v python3 >/dev/null 2>&1; then
+          case "$cmdline" in
+            *--disable-agent-ipc*) ;;
+            *)
+              if ! python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from gador_process import query_uds_status; res = query_uds_status(sys.argv[2], timeout_sec=1.2); sys.exit(0 if res.get('reachable') else 1)" "$ROOT/clients/tray" "$sock_path" 2>/dev/null; then
+                should_supersede=1
+              fi
+              ;;
+          esac
+        fi
+        ;;
+    esac
+
+    if [ "$should_supersede" -eq 1 ]; then
+      if [ -f "$ROOT/clients/tray/gador_process.py" ] && command -v python3 >/dev/null 2>&1; then
+        python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from gador_process import stop_gador; stop_gador(sys.argv[2], sys.argv[3], graceful=True, timeout_sec=3.0)" "$ROOT/clients/tray" "$data_dir" "$sock_path" >/dev/null 2>&1 || true
+      else
         kill -TERM "$lock_pid" 2>/dev/null || true
         for _ in $(seq 1 50); do
           if ! kill -0 "$lock_pid" 2>/dev/null; then
@@ -156,8 +193,8 @@ supersede_headless_daemon() {
         if [ -S "$sock_path" ]; then
           rm -f "$sock_path" 2>/dev/null || true
         fi
-        ;;
-    esac
+      fi
+    fi
   fi
 }
 

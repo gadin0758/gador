@@ -584,7 +584,23 @@ def stop_gador(
 
     if ordered_targets:
         if graceful:
-            for pid in ordered_targets:
+            # 优先只向主进程与 UI 根进程发 SIGTERM，让 Chromium 主进程有序关闭子进程，
+            # 避免提前打断 GPU/NetworkService/Zygote 导致主进程在退出流程中卡死。
+            graceful_roots: list[int] = []
+            if main_pid is not None and main_pid in ordered_targets:
+                graceful_roots.append(main_pid)
+            else:
+                for pid in gador_pids:
+                    argv = _read_cmdline(pid, proc_root) or []
+                    if not any(arg.startswith("--type=") for arg in argv):
+                        graceful_roots.append(pid)
+            for pid in ui_pids:
+                if pid not in graceful_roots:
+                    graceful_roots.append(pid)
+            if not graceful_roots:
+                graceful_roots = list(ordered_targets)
+
+            for pid in graceful_roots:
                 _send_signal_safe(pid, signal.SIGTERM)
 
             deadline = time.monotonic() + max(0.0, float(timeout_sec))
@@ -593,25 +609,38 @@ def stop_gador(
                 survivors = [p for p in survivors if _is_pid_alive(p, proc_root)]
                 if not survivors:
                     break
-                time.sleep(0.1)
+                time.sleep(0.05)
 
             survivors = [p for p in ordered_targets if _is_pid_alive(p, proc_root)]
             survivor_set = set(survivors)
             stopped_pids = [p for p in ordered_targets if p not in survivor_set]
 
-            if survivors:
-                for pid in survivors:
+            # 二次扫描以捕获主进程退出期间新派生/过继的残留子进程，全部强制 SIGKILL
+            extra_info = inspect_gador_processes(
+                norm_data_dir, include_ui=include_ui, proc_root=proc_root
+            )
+            extra_survivors = [
+                p
+                for p in (extra_info["pids"] + (extra_info["ui_pids"] if include_ui else []))
+                if p not in excluded and p not in survivor_set and _is_pid_alive(p, proc_root)
+            ]
+            all_kill_targets = survivors + extra_survivors
+
+            if all_kill_targets:
+                for pid in all_kill_targets:
                     _send_signal_safe(pid, signal.SIGKILL)
-                kill_deadline = time.monotonic() + 0.5
+                kill_deadline = time.monotonic() + 2.0
                 while time.monotonic() < kill_deadline:
-                    if not any(_is_pid_alive(p, proc_root) for p in survivors):
+                    if not any(_is_pid_alive(p, proc_root) for p in all_kill_targets):
                         break
                     time.sleep(0.05)
-                killed_pids = [p for p in survivors if not _is_pid_alive(p, proc_root)]
+                killed_pids = [
+                    p for p in all_kill_targets if not _is_pid_alive(p, proc_root)
+                ]
         else:
             for pid in ordered_targets:
                 _send_signal_safe(pid, signal.SIGKILL)
-            kill_deadline = time.monotonic() + 0.5
+            kill_deadline = time.monotonic() + 2.0
             while time.monotonic() < kill_deadline:
                 if not any(_is_pid_alive(p, proc_root) for p in ordered_targets):
                     break

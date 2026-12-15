@@ -724,10 +724,25 @@ ChromeBrowserMainExtraPartsAgentKernel::HandleUdsRequestOnWorkerThread(
           base::Unretained(this), connection_id, peer_pid, request_json,
           ScopedReplyPromise(std::move(promise))));
 
-  if (future.wait_for(kUiDispatchTimeout) != std::future_status::ready) {
-    return MakeErrorReply(0, "ERR_INTERNAL", "Kernel UI dispatch timed out");
+  // 分片等待 UI 线程回复，确保 PostMainMessageLoopRun 置位 shutting_down_ 后
+  // 工作线程在 25ms 内立即退出，避免与 UdsPosixServer::Stop() 的 thread::join 死锁。
+  const auto deadline = std::chrono::steady_clock::now() + kUiDispatchTimeout;
+  constexpr auto kShutdownPollSlice = std::chrono::milliseconds(25);
+  while (true) {
+    if (shutting_down_.load(std::memory_order_acquire)) {
+      return MakeErrorReply(0, "ERR_INTERNAL", "Browser kernel is shutting down");
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return MakeErrorReply(0, "ERR_INTERNAL", "Kernel UI dispatch timed out");
+    }
+    const auto remaining = deadline - now;
+    const auto slice =
+        remaining < kShutdownPollSlice ? remaining : kShutdownPollSlice;
+    if (future.wait_for(slice) == std::future_status::ready) {
+      return future.get();
+    }
   }
-  return future.get();
 }
 
 void ChromeBrowserMainExtraPartsAgentKernel::HandleUdsDisconnectOnWorkerThread(
@@ -784,10 +799,24 @@ std::vector<std::string> ChromeBrowserMainExtraPartsAgentKernel::
           },
           base::Unretained(this), ScopedReplayPromise(std::move(promise))));
 
-  if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-    return {};
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  constexpr auto kShutdownPollSlice = std::chrono::milliseconds(25);
+  while (true) {
+    if (shutting_down_.load(std::memory_order_acquire)) {
+      return {};
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return {};
+    }
+    const auto remaining = deadline - now;
+    const auto slice =
+        remaining < kShutdownPollSlice ? remaining : kShutdownPollSlice;
+    if (future.wait_for(slice) == std::future_status::ready) {
+      return future.get();
+    }
   }
-  return future.get();
 }
 
 void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(

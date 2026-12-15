@@ -857,3 +857,139 @@ test("G4: bin/gador launcher forwards --bg/--monitor and autostart-triggers bg t
     stub.cleanup();
   }
 });
+
+// ============================================================================
+// G6 — supersede_headless_daemon cleans stale locks & stuck desktop blockers,
+//      while preserving healthy responsive desktop instances
+// ============================================================================
+test("G6: launcher supersedes stuck unresponsive desktop gador-bin and dead locks, spares healthy desktop", async () => {
+  const pyBin = spawnSync("which", ["python3"], { encoding: "utf8" }).stdout.trim();
+  assert.ok(pyBin && fs.existsSync(pyBin), "python3 executable must exist");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gador-g6-"));
+  const launcherPath = path.join(tmpDir, "bin", "gador");
+  const trayDir = path.join(tmpDir, "clients", "tray");
+  fs.mkdirSync(path.dirname(launcherPath), { recursive: true });
+  fs.mkdirSync(trayDir, { recursive: true });
+  fs.writeFileSync(launcherPath, readLauncherSource(), { mode: 0o755 });
+  fs.copyFileSync(path.join(TRAY_DIR, "gador_process.py"), path.join(trayDir, "gador_process.py"));
+
+  // 提取 supersede_headless_daemon 函数并在隔离环境中异步调用（避免阻塞同进程 mockUds 事件循环）
+  const runSupersede = (dataDir, sockPath) =>
+    new Promise((resolve, reject) => {
+      const script = `
+        set -euo pipefail
+        ROOT="${tmpDir}"
+        eval "$(awk '/^supersede_headless_daemon\\(\\) \\{/,/^\\}/' "${launcherPath}")"
+        supersede_headless_daemon "$1" "$2"
+      `;
+      const child = spawn("bash", ["-c", script, "_", dataDir, sockPath], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`runSupersede timed out: ${stderr}`));
+      }, 10000);
+      child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+      child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on("close", (status) => {
+        clearTimeout(timer);
+        resolve({ status, stdout, stderr });
+      });
+    });
+
+  const fakeGadorBin = path.join(tmpDir, "gador-bin");
+  fs.symlinkSync(pyBin, fakeGadorBin);
+
+  const isPidAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
+      const line = status.split("\n").find((l) => l.startsWith("State:"));
+      return !(line && line.includes("Z"));
+    } catch {
+      return false;
+    }
+  };
+
+  const procs = [];
+  try {
+    // 1) 死锁文件（指向不存在的 PID）：应被自动清理
+    const deadDir = path.join(tmpDir, "dead-data");
+    fs.mkdirSync(deadDir, { recursive: true });
+    const deadLock = path.join(deadDir, "SingletonLock");
+    fs.symlinkSync(`${os.hostname()}-99999999`, deadLock);
+    const deadRes = await runSupersede(deadDir, path.join(tmpDir, "dead.sock"));
+    assert.equal(deadRes.status, 0, `dead lock supersede failed: ${deadRes.stderr}`);
+    assert.equal(fs.existsSync(deadLock), false, "dead SingletonLock must be removed");
+
+    // 2) 卡死的桌面 gador-bin（无 UDS 响应）：应被自动清理终止
+    const stuckDir = path.join(tmpDir, "stuck-data");
+    fs.mkdirSync(stuckDir, { recursive: true });
+    const stuckSock = path.join(tmpDir, "stuck.sock");
+    const stuckProc = spawn(
+      fakeGadorBin,
+      ["-c", "import time; time.sleep(60)", "--ozone-platform=wayland", `--user-data-dir=${stuckDir}`],
+      { stdio: "ignore" }
+    );
+    procs.push(stuckProc);
+    await sleep(150);
+    assert.ok(isPidAlive(stuckProc.pid), "stuck fake gador-bin should be alive initially");
+    const stuckLock = path.join(stuckDir, "SingletonLock");
+    fs.symlinkSync(`${os.hostname()}-${stuckProc.pid}`, stuckLock);
+
+    const stuckRes = await runSupersede(stuckDir, stuckSock);
+    assert.equal(stuckRes.status, 0, `stuck desktop supersede failed: ${stuckRes.stderr}`);
+    assert.ok(!isPidAlive(stuckProc.pid), "stuck unresponsive desktop gador-bin must be terminated");
+    assert.equal(fs.existsSync(stuckLock), false, "stuck SingletonLock must be removed");
+
+    // 3) 健康的桌面 gador-bin（UDS 可达）：绝不能被误杀
+    const healthyDir = path.join(tmpDir, "healthy-data");
+    fs.mkdirSync(healthyDir, { recursive: true });
+    const healthySock = path.join(tmpDir, "healthy.sock");
+    const mockUds = net.createServer((conn) => {
+      const dec = new FrameDecoder();
+      conn.on("data", (chunk) => {
+        for (const msg of dec.push(chunk)) {
+          if (msg.method === "agent.capabilities") {
+            conn.write(encodeFrame({ id: msg.id, result: { runtimeMode: "desktop", viewMountAvailable: true } }));
+          } else if (msg.method === "space.list") {
+            conn.write(encodeFrame({ id: msg.id, result: { spaces: [] } }));
+          }
+        }
+      });
+    });
+    await new Promise((resolve) => mockUds.listen(healthySock, resolve));
+    try {
+      const healthyProc = spawn(
+        fakeGadorBin,
+        ["-c", "import time; time.sleep(60)", "--ozone-platform=wayland", `--user-data-dir=${healthyDir}`],
+        { stdio: "ignore" }
+      );
+      procs.push(healthyProc);
+      await sleep(150);
+      const healthyLock = path.join(healthyDir, "SingletonLock");
+      fs.symlinkSync(`${os.hostname()}-${healthyProc.pid}`, healthyLock);
+
+      const healthyRes = await runSupersede(healthyDir, healthySock);
+      assert.equal(healthyRes.status, 0, `healthy desktop check failed: ${healthyRes.stderr}`);
+      assert.ok(isPidAlive(healthyProc.pid), "healthy responsive desktop gador-bin MUST stay alive");
+      assert.ok(fs.lstatSync(healthyLock).isSymbolicLink(), "healthy SingletonLock MUST remain intact");
+    } finally {
+      await new Promise((resolve) => mockUds.close(resolve));
+    }
+  } finally {
+    for (const p of procs) {
+      try {
+        process.kill(p.pid, "SIGKILL");
+      } catch {}
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
