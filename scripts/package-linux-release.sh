@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${1:-$REPO_ROOT/dist/gador}"
 RELEASE_DIR="${2:-$REPO_ROOT/dist/release}"
-VERSION="${GADOR_VERSION:-v0.1.1}"
+VERSION="${GADOR_VERSION:-v0.1.3}"
 ARCH="$(uname -m)"
 BUNDLE_NAME="gador-${VERSION}-linux-${ARCH}"
 STAGE_DIR="$RELEASE_DIR/$BUNDLE_NAME"
@@ -16,13 +16,13 @@ if [ ! -x "$DIST_DIR/lib/gador-engine/gador-bin" ]; then
   exit 1
 fi
 
-echo "[RELEASE] Staging clean Linux bundle (excluding modules/vpn and modules/privacy-shield) ..."
+echo "[RELEASE] Staging clean Linux bundle (excluding optional modules: vpn, privacy-shield, media-watch) ..."
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
 
-# Copy runtime bundle and strictly remove concrete security/privacy modules
+# Copy runtime bundle and strictly remove all optional modules (keep framework only)
 cp -a "$DIST_DIR/." "$STAGE_DIR/"
-rm -rf "$STAGE_DIR/modules/vpn" "$STAGE_DIR/modules/privacy-shield"
+rm -rf "$STAGE_DIR/modules/vpn" "$STAGE_DIR/modules/privacy-shield" "$STAGE_DIR/modules/media-watch"
 
 # Bundle full user/API/module-developer documentation inside the Linux release archive
 mkdir -p "$STAGE_DIR/docs"
@@ -120,9 +120,9 @@ echo "  - Custom modules: see $INSTALL_HOME/docs/module-developer-guide.md"
 EOF
 chmod +x "$STAGE_DIR/install.sh"
 
-# Hard safety verification: abort if vpn or privacy-shield leaked into staging
-if [ -e "$STAGE_DIR/modules/vpn" ] || [ -e "$STAGE_DIR/modules/privacy-shield" ]; then
-  echo "[ERR] Forbidden module directory leaked into release staging!" >&2
+# Hard safety verification: abort if any optional module leaked into staging
+if [ -e "$STAGE_DIR/modules/vpn" ] || [ -e "$STAGE_DIR/modules/privacy-shield" ] || [ -e "$STAGE_DIR/modules/media-watch" ]; then
+  echo "[ERR] Forbidden optional module directory leaked into release staging!" >&2
   exit 1
 fi
 

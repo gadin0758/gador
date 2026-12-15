@@ -4,7 +4,7 @@
 
 > **免责声明 / 叠个甲**：本项目主要由 **AI 辅助制作**，**纯粹是为了自己使用而写的小工具**（因为需要一个可以让 AI 介入且顺手的浏览器，但一直没找到自己喜欢的，就干脆基于 Chromium 自己拼了一个）。目前仅提供 **Linux x86_64** 发行包，代码和文档按个人使用习惯编写，不保证适配所有环境，也不提供商业级保障；欢迎参考或按需自改，使用前请自行评估风险。
 
-**AI-Agent 原生 Linux Chromium 浏览器**（基于 Chromium `158.0.8127.36` 内核构建，最新发行版：**`v0.1.2`**）。
+**AI-Agent 原生 Linux Chromium 浏览器**（基于 Chromium `158.0.8127.36` 内核构建，最新发行版：**`v0.1.3`**）。
 
 Gador 将日常桌面浏览与 AI 自动化控制面原生融合，提供**桌面无窗口守护模式（`--agent-daemon`）与按需热晋升（`--promote`）**、**四态物理隔离 AgentSpace（`shared` / `private` / `scoped` / `identity`）**、**出站域名审计/拦截 + `writePolicy` + 账号级/密码/支付硬围栏与即时人工接管（`USER_ACTIVE`）**、**原生光效界面（Optical Lightfield）**以及**开箱即用的 Wayland + Fcitx5 中文输入法与 VA-API/HEVC 硬件解码**。
 
@@ -12,11 +12,12 @@ Gador 将日常桌面浏览与 AI 自动化控制面原生融合，提供**桌�
 
 ## 最新主线与版本亮点
 
-### 主线最新进展（`main`）
+### `v0.1.3` 更新亮点
 
 - **安全底座（出站审计/拦截 + `writePolicy` + 账号级三层围栏）**：在 Chromium 浏览器进程网络层（`patches/0012`）接入按页/按空间出站审计与拦截（`audit` / `enforce_exfil` / `enforce_strict`，弹窗自动继承）；提供 `space` 级 `writePolicy`（`read_only` / `confirm` / `full`）CDP + 网络层双保险；对退出登录、删号/删库、改密、提交订单等账号级高危操作实施 URL + 交互语义 + 网络三层拦截并强制切入 `USER_ACTIVE` 人工接管；策略修改仅限宿主机本地 UI/工具栏/`gador-ctl`，MCP 端严格只读。
 - **多账号具名身份与登录态体检**：新增 `identity`（独立持久化具名账号档案，同站工作号/个人号并存）与 `scoped`（按域单向只读 Cookie 投影，严格区分 host-only 与 domain cookie 且禁止写回污染主档案）；提供零 Cookie 明文泄露的 `space.authStatus`、`space.requestLogin`（含 2FA/OAuth 登录路径守卫的自动交回）与宿主专用的 `space.completeLogin`。
 - **高层 MCP 操控与守护热晋升**：新增 `browser_wait_for`（`visible`/`hidden`/`present`/`absent` 四态多元素等待、支持 `AbortSignal` 取消、超时返回结构化结果不抛错）；`browser_snapshot` / `browser_type` / `browser_click` 原生支持同源 `iframe` 表单与 `contenteditable`/`designMode` 富文本编辑器（`iframeSelector >>> innerSelector`）；支持 SSO 跨站登录接管与持久化全局允许域名，以及无窗口守护进程热晋升为可见桌面态（`gador --promote` / `gador-ctl promote`）。
+- **退出死锁与后台停机卡死彻底修复**：C++ UDS 工作线程改用 25ms 分片等待并检测 `shutting_down_`，消除浏览器退出时长达 20s 的 `PostMainMessageLoopRun` / `UdsPosixServer::Stop` 死锁；`gador-bg` 后台管理窗口退出时等待在途停止/重启流程收尾，不再中途截断 `stop_gador`；优雅停止优先只向主进程发 `SIGTERM` 并在超时后二次扫描清扫残留子进程；启动器自动接管并清理死锁、已替换旧二进制与僵死无响应的旧实例。
 
 ### `v0.1.2` 更新亮点
 
@@ -50,12 +51,12 @@ Gador 将日常桌面浏览与 AI 自动化控制面原生融合，提供**桌�
 
 **方式 A：直接安装 GitHub Release 预编译发行包（推荐，Linux x86_64）**
 
-从 [Releases (`v0.1.2`)](https://github.com/gadin0758/gador/releases/tag/v0.1.2) 下载 `gador-v0.1.2-linux-x86_64.tar.xz` 与 `SHA256SUMS.txt`：
+从 [Releases (`v0.1.3`)](https://github.com/gadin0758/gador/releases/tag/v0.1.3) 下载 `gador-v0.1.3-linux-x86_64.tar.xz` 与 `SHA256SUMS.txt`：
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-tar -xJf gador-v0.1.2-linux-x86_64.tar.xz
-cd gador-v0.1.2-linux-x86_64 && ./install.sh
+tar -xJf gador-v0.1.3-linux-x86_64.tar.xz
+cd gador-v0.1.3-linux-x86_64 && ./install.sh
 ```
 
 **方式 B：从本仓库增量打包并本机安装**
