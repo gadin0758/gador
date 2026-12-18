@@ -1,0 +1,43 @@
+--- a/content/browser/renderer_host/media/media_devices_manager.cc
++++ b/content/browser/renderer_host/media/media_devices_manager.cc
+@@ -1525,10 +1525,38 @@
+     const blink::WebMediaDeviceInfoArray& snapshot) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
+   CHECK(blink::IsValidMediaDeviceType(type), base::NotFatalUntil::M155);
+-  UpdateSnapshot(type, snapshot);
++
++  // Gador #4: on headless/peripheral-free hosts where the OS returns zero
++  // devices, supply a deterministic desktop placeholder BEFORE Chromium's
++  // anonymization & permission gate so per-origin HMAC deviceIds and
++  // empty-label-before-getUserMedia invariants remain 100% authentic.
++  // Hosts with real audio/video devices pass through completely untouched.
++  blink::WebMediaDeviceInfoArray fallback_snapshot;
++  if (!use_fake_devices_ && snapshot.empty()) {
++    switch (type) {
++      case MediaDeviceType::kMediaAudioInput:
++        fallback_snapshot.emplace_back("default", "Built-in Audio Analog Stereo",
++                                       "gador-audio-group-0");
++        break;
++      case MediaDeviceType::kMediaAudioOutput:
++        fallback_snapshot.emplace_back("default", "Built-in Audio Analog Stereo",
++                                       "gador-audio-group-0");
++        break;
++      case MediaDeviceType::kMediaVideoInput:
++        fallback_snapshot.emplace_back("gador-cam-0", "Integrated Webcam",
++                                       "gador-video-group-0");
++        break;
++      default:
++        break;
++    }
++  }
++  const blink::WebMediaDeviceInfoArray& effective =
++      fallback_snapshot.empty() ? snapshot : fallback_snapshot;
++
++  UpdateSnapshot(type, effective);
+   cache_infos_[static_cast<size_t>(type)].UpdateCompleted();
+   cache_is_populated_[static_cast<size_t>(type)] = true;
+-  SendLogMessage(GetDevicesEnumeratedLogString(request_id, type, snapshot));
++  SendLogMessage(GetDevicesEnumeratedLogString(request_id, type, effective));
+ 
+   if (cache_policies_[static_cast<size_t>(type)] == CachePolicy::NO_CACHE) {
+     for (auto& request : client_requests_) {

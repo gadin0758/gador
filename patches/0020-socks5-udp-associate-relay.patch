@@ -1,0 +1,964 @@
+diff --git a/net/BUILD.gn b/net/BUILD.gn
+--- a/net/BUILD.gn
++++ b/net/BUILD.gn
+@@ -1067,6 +1067,8 @@
+     "socket/socket_tag.h",
+     "socket/socks5_client_socket.cc",
+     "socket/socks5_client_socket.h",
++    "socket/socks5_udp_socket.cc",
++    "socket/socks5_udp_socket.h",
+     "socket/socks_client_socket.cc",
+     "socket/socks_client_socket.h",
+     "socket/socks_connect_job.cc",
+diff --git a/net/socket/socks5_client_socket.cc b/net/socket/socks5_client_socket.cc
+--- a/net/socket/socks5_client_socket.cc
++++ b/net/socket/socks5_client_socket.cc
+@@ -30,6 +30,7 @@
+ const unsigned int SOCKS5ClientSocket::kReadHeaderSize = 5;
+ const uint8_t SOCKS5ClientSocket::kSOCKS5Version = 0x05;
+ const uint8_t SOCKS5ClientSocket::kTunnelCommand = 0x01;
++const uint8_t SOCKS5ClientSocket::kUdpAssociateCommand = 0x03;
+ const uint8_t SOCKS5ClientSocket::kNullByte = 0x00;
+ 
+ static_assert(sizeof(struct in_addr) == 4, "incorrect system size of IPv4");
+@@ -39,9 +40,20 @@
+     std::unique_ptr<StreamSocket> transport_socket,
+     const HostPortPair& destination,
+     const NetworkTrafficAnnotationTag& traffic_annotation)
++    : SOCKS5ClientSocket(std::move(transport_socket),
++                         destination,
++                         traffic_annotation,
++                         kTunnelCommand) {}
++
++SOCKS5ClientSocket::SOCKS5ClientSocket(
++    std::unique_ptr<StreamSocket> transport_socket,
++    const HostPortPair& destination,
++    const NetworkTrafficAnnotationTag& traffic_annotation,
++    uint8_t command)
+     : io_callback_(base::BindRepeating(&SOCKS5ClientSocket::OnIOComplete,
+                                        base::Unretained(this))),
+       transport_socket_(std::move(transport_socket)),
++      command_(command),
+       destination_(destination),
+       net_log_(transport_socket_->NetLog()),
+       traffic_annotation_(traffic_annotation) {}
+@@ -334,25 +346,61 @@
+   return OK;
+ }
+ 
++void SOCKS5ClientSocket::ParseBoundEndpoint() {
++  bound_endpoint_ = IPEndPoint();
++  if (!read_buf_) {
++    return;
++  }
++  base::span<const uint8_t> buf = read_buf_->everything();
++  if (buf.size() < 8u) {
++    return;
++  }
++  constexpr size_t kAddrOffset = 4u;
++  size_t addr_len = 0;
++  if (buf[3] == kEndPointResolvedIPv4) {
++    addr_len = 4u;
++  } else if (buf[3] == kEndPointResolvedIPv6) {
++    addr_len = 16u;
++  } else {
++    return;
++  }
++  if (buf.size() < kAddrOffset + addr_len + 2u) {
++    return;
++  }
++  const IPAddress address(buf.subspan(kAddrOffset, addr_len));
++  const uint16_t port =
++      static_cast<uint16_t>((buf[kAddrOffset + addr_len] << 8) |
++                            buf[kAddrOffset + addr_len + 1u]);
++  bound_endpoint_ = IPEndPoint(address, port);
++}
++
+ scoped_refptr<DrainableIOBuffer> SOCKS5ClientSocket::BuildHandshakeWriteBuffer()
+     const {
+   std::vector<uint8_t> handshake;
+   handshake.reserve(7 + destination_.host().size());
+ 
+   handshake.push_back(kSOCKS5Version);
+-  handshake.push_back(kTunnelCommand);  // Connect command
++  handshake.push_back(command_);  // CONNECT or UDP ASSOCIATE
+   handshake.push_back(kNullByte);       // Reserved null
+ 
+-  handshake.push_back(kEndPointDomain);  // The type of the address.
++  if (command_ == kUdpAssociateCommand) {
++    // RFC 1928 §7: declare 0.0.0.0:0 so the proxy learns our UDP source from
++    // the first datagram instead of dropping packets.
++    handshake.push_back(kEndPointResolvedIPv4);
++    handshake.insert(handshake.end(), {0x00, 0x00, 0x00, 0x00});
++    handshake.insert(handshake.end(), {0x00, 0x00});
++  } else {
++    handshake.push_back(kEndPointDomain);  // The type of the address.
+ 
+-  // First add the size of the hostname, followed by the hostname. The length of
+-  // the hostname must fit within one byte.
+-  const auto& host = destination_.host();
+-  handshake.push_back(base::checked_cast<uint8_t>(host.size()));
+-  handshake.insert(handshake.end(), host.begin(), host.end());
++    // First add the size of the hostname, followed by the hostname. The length of
++    // the hostname must fit within one byte.
++    const auto& host = destination_.host();
++    handshake.push_back(base::checked_cast<uint8_t>(host.size()));
++    handshake.insert(handshake.end(), host.begin(), host.end());
+ 
+-  auto nw_port = base::U16ToBigEndian(destination_.port());
+-  handshake.insert(handshake.end(), nw_port.begin(), nw_port.end());
++    auto nw_port = base::U16ToBigEndian(destination_.port());
++    handshake.insert(handshake.end(), nw_port.begin(), nw_port.end());
++  }
+ 
+   auto base_buffer = base::MakeRefCounted<VectorIOBuffer>(std::move(handshake));
+   return base::MakeRefCounted<DrainableIOBuffer>(std::move(base_buffer),
+@@ -463,6 +511,7 @@
+   // of the response since they represent the SOCKSv5 endpoint and have
+   // no use when doing a tunnel connection.
+   if (read_buf_->RemainingCapacity() == 0) {
++    ParseBoundEndpoint();
+     completed_handshake_ = true;
+     read_buf_.reset();
+     next_state_ = STATE_NONE;
+diff --git a/net/socket/socks5_client_socket.h b/net/socket/socks5_client_socket.h
+--- a/net/socket/socks5_client_socket.h
++++ b/net/socket/socks5_client_socket.h
+@@ -16,6 +16,7 @@
+ #include "net/base/completion_once_callback.h"
+ #include "net/base/completion_repeating_callback.h"
+ #include "net/base/host_port_pair.h"
++#include "net/base/ip_endpoint.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/net_export.h"
+ #include "net/log/net_log_with_source.h"
+@@ -41,6 +42,18 @@
+                      const HostPortPair& destination,
+                      const NetworkTrafficAnnotationTag& traffic_annotation);
+ 
++  // Gador #5: RFC 1928 CMD selector (kTunnelCommand = 0x01 or
++  // kUdpAssociateCommand = 0x03). For UDP ASSOCIATE, callers read
++  // bound_endpoint() after Connect() completes.
++  SOCKS5ClientSocket(std::unique_ptr<StreamSocket> transport_socket,
++                     const HostPortPair& destination,
++                     const NetworkTrafficAnnotationTag& traffic_annotation,
++                     uint8_t command);
++
++  static const uint8_t kUdpAssociateCommand;
++
++  const IPEndPoint& bound_endpoint() const { return bound_endpoint_; }
++
+   SOCKS5ClientSocket(const SOCKS5ClientSocket&) = delete;
+   SOCKS5ClientSocket& operator=(const SOCKS5ClientSocket&) = delete;
+ 
+@@ -120,11 +133,17 @@
+   // Creates a DrainableIOBuffer containing the SOCKS handshake.
+   scoped_refptr<DrainableIOBuffer> BuildHandshakeWriteBuffer() const;
+ 
++  // Parses BND.ADDR/BND.PORT from the completed SOCKS5 reply.
++  void ParseBoundEndpoint();
++
+   CompletionRepeatingCallback io_callback_;
+ 
+   // Stores the underlying socket.
+   std::unique_ptr<StreamSocket> transport_socket_;
+ 
++  uint8_t command_ = 0x01;
++  IPEndPoint bound_endpoint_;
++
+   State next_state_ = STATE_NONE;
+ 
+   // Stores the callback to the layer above, called on completing Connect().
+diff --git a/net/socket/socks5_udp_socket.cc b/net/socket/socks5_udp_socket.cc
+new file mode 100644
+--- /dev/null
++++ b/net/socket/socks5_udp_socket.cc
+@@ -0,0 +1,470 @@
++// Copyright 2026 gador Authors.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "net/socket/socks5_udp_socket.h"
++
++#include <utility>
++
++#include "base/check.h"
++#include "base/check_op.h"
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "net/base/io_buffer.h"
++#include "net/base/ip_address.h"
++#include "net/base/net_errors.h"
++#include "net/socket/stream_socket.h"
++
++namespace net {
++
++namespace {
++
++constexpr uint8_t kAtypIPv4 = 0x01;
++constexpr uint8_t kAtypIPv6 = 0x04;
++
++int HeaderSizeFor(const IPEndPoint& address) {
++  return address.address().IsIPv4() ? SOCKS5UDPSocket::kHeaderOverheadIPv4
++                                    : SOCKS5UDPSocket::kHeaderOverheadIPv6;
++}
++
++size_t WriteHeader(const IPEndPoint& address, base::span<uint8_t> out) {
++  const base::span<const uint8_t> addr_bytes = address.address().bytes();
++  out[0] = 0x00;
++  out[1] = 0x00;
++  out[2] = 0x00;  // FRAG = 0
++  out[3] = address.address().IsIPv4() ? kAtypIPv4 : kAtypIPv6;
++  out.subspan(4u, addr_bytes.size()).copy_from(addr_bytes);
++  const size_t port_off = 4u + addr_bytes.size();
++  out[port_off] = static_cast<uint8_t>(address.port() >> 8);
++  out[port_off + 1u] = static_cast<uint8_t>(address.port() & 0xff);
++  return port_off + 2u;
++}
++
++size_t ParseHeader(base::span<const uint8_t> pkt, IPEndPoint* source) {
++  if (pkt.size() < 10u || pkt[0] != 0x00 || pkt[1] != 0x00 || pkt[2] != 0x00) {
++    return 0u;
++  }
++  size_t addr_len = 0;
++  if (pkt[3] == kAtypIPv4) {
++    addr_len = 4u;
++  } else if (pkt[3] == kAtypIPv6) {
++    addr_len = 16u;
++  } else {
++    return 0u;
++  }
++  const size_t port_off = 4u + addr_len;
++  if (pkt.size() < port_off + 2u) {
++    return 0u;
++  }
++  const IPAddress address(pkt.subspan(4u, addr_len));
++  const uint16_t port =
++      static_cast<uint16_t>((pkt[port_off] << 8) | pkt[port_off + 1u]);
++  *source = IPEndPoint(address, port);
++  return port_off + 2u;
++}
++
++}  // namespace
++
++SOCKS5UDPSocket::PendingSend::PendingSend(scoped_refptr<IOBuffer> buf,
++                                          int buf_len,
++                                          const IPEndPoint& address,
++                                          CompletionOnceCallback callback)
++    : buf(std::move(buf)),
++      buf_len(buf_len),
++      address(address),
++      callback(std::move(callback)) {}
++
++SOCKS5UDPSocket::PendingSend::PendingSend(PendingSend&&) = default;
++SOCKS5UDPSocket::PendingSend::~PendingSend() = default;
++
++SOCKS5UDPSocket::SOCKS5UDPSocket(
++    std::unique_ptr<DatagramServerSocket> inner,
++    std::unique_ptr<StreamSocket> control_socket,
++    const HostPortPair& proxy,
++    const NetworkTrafficAnnotationTag& traffic_annotation)
++    : inner_(std::move(inner)),
++      transport_(std::move(control_socket)),
++      proxy_(proxy),
++      traffic_annotation_(traffic_annotation) {}
++
++SOCKS5UDPSocket::~SOCKS5UDPSocket() = default;
++
++int SOCKS5UDPSocket::Listen(const IPEndPoint& address) {
++  // Fail-closed when --socks5-udp is enabled without a valid control transport.
++  if (!transport_) {
++    associated_ = false;
++    association_error_ = ERR_PROXY_CONNECTION_FAILED;
++    return ERR_PROXY_CONNECTION_FAILED;
++  }
++  const int rv = inner_->Listen(address);
++  if (rv != OK) {
++    return rv;
++  }
++  const int connect_rv = transport_->Connect(base::BindOnce(
++      &SOCKS5UDPSocket::OnTransportConnected, weak_factory_.GetWeakPtr()));
++  if (connect_rv != ERR_IO_PENDING) {
++    OnTransportConnected(connect_rv);
++  }
++  return OK;
++}
++
++void SOCKS5UDPSocket::OnTransportConnected(int result) {
++  if (result != OK) {
++    TerminateAssociation(result);
++    return;
++  }
++  control_ = std::make_unique<SOCKS5ClientSocket>(
++      std::move(transport_), proxy_, traffic_annotation_,
++      SOCKS5ClientSocket::kUdpAssociateCommand);
++  const int rv = control_->Connect(base::BindOnce(
++      &SOCKS5UDPSocket::OnAssociateComplete, weak_factory_.GetWeakPtr()));
++  if (rv != ERR_IO_PENDING) {
++    OnAssociateComplete(rv);
++  }
++}
++
++void SOCKS5UDPSocket::OnAssociateComplete(int result) {
++  if (result == OK) {
++    relay_ = control_->bound_endpoint();
++    if (relay_.address().IsZero()) {
++      IPEndPoint peer;
++      if (relay_.port() != 0 && control_->GetPeerAddress(&peer) == OK) {
++        relay_ = IPEndPoint(peer.address(), relay_.port());
++      } else {
++        result = ERR_SOCKS_CONNECTION_FAILED;
++      }
++    } else if (relay_.port() == 0) {
++      result = ERR_SOCKS_CONNECTION_FAILED;
++    }
++  }
++  if (result == OK) {
++    associated_ = true;
++    StartControlMonitor();
++    // Control monitor may have synchronously observed EOF/RST.
++    if (association_error_ != OK) {
++      return;
++    }
++    FlushPending(OK);
++    return;
++  }
++  TerminateAssociation(result);
++}
++
++void SOCKS5UDPSocket::StartControlMonitor() {
++  if (!control_ || association_error_ != OK) {
++    return;
++  }
++  if (!control_read_buf_) {
++    control_read_buf_ = base::MakeRefCounted<IOBufferWithSize>(16);
++  }
++  const int rv = control_->Read(
++      control_read_buf_.get(), control_read_buf_->size(),
++      base::BindOnce(&SOCKS5UDPSocket::OnControlReadComplete,
++                     weak_factory_.GetWeakPtr()));
++  if (rv != ERR_IO_PENDING) {
++    OnControlReadComplete(rv);
++  }
++}
++
++void SOCKS5UDPSocket::OnControlReadComplete(int result) {
++  if (association_error_ != OK) {
++    return;
++  }
++  // RFC 1928 §7: a UDP association terminates when the TCP control connection
++  // closes (EOF == 0) or errors (< 0).
++  if (result <= 0) {
++    TerminateAssociation(result == 0 ? ERR_CONNECTION_CLOSED : result);
++    return;
++  }
++  // Ignore unexpected trailing bytes on control channel and keep monitoring.
++  StartControlMonitor();
++}
++
++void SOCKS5UDPSocket::TerminateAssociation(int error) {
++  const int err = (error == OK) ? ERR_CONNECTION_CLOSED : error;
++  associated_ = false;
++  if (association_error_ == OK) {
++    association_error_ = err;
++  }
++  control_read_buf_.reset();
++  if (control_) {
++    control_->Disconnect();
++  }
++  if (transport_) {
++    transport_->Disconnect();
++  }
++  FlushPending(association_error_);
++  CompletionOnceCallback recv_cb = std::move(recv_callback_);
++  ResetRecvState();
++  if (recv_cb) {
++    std::move(recv_cb).Run(association_error_);
++  }
++}
++
++void SOCKS5UDPSocket::FlushPending(int result) {
++  std::vector<PendingSend> pending = std::move(pending_);
++  pending_.clear();
++  for (PendingSend& p : pending) {
++    if (result != OK) {
++      std::move(p.callback).Run(result);
++      continue;
++    }
++    auto split = base::SplitOnceCallback(std::move(p.callback));
++    const int rv = SendFramed(p.buf.get(), p.buf_len, p.address,
++                              std::move(split.first));
++    if (rv != ERR_IO_PENDING) {
++      std::move(split.second).Run(rv);
++    }
++  }
++}
++
++int SOCKS5UDPSocket::SendFramed(IOBuffer* buf,
++                                int buf_len,
++                                const IPEndPoint& address,
++                                CompletionOnceCallback callback) {
++  const int header_size = HeaderSizeFor(address);
++  auto framed = base::MakeRefCounted<IOBufferWithSize>(header_size + buf_len);
++  const size_t written = WriteHeader(address, framed->span());
++  DCHECK_EQ(written, static_cast<size_t>(header_size));
++  framed->span()
++      .subspan(written)
++      .copy_prefix_from(buf->span().first(static_cast<size_t>(buf_len)));
++
++  auto on_done = base::BindOnce(
++      [](scoped_refptr<IOBuffer> keep_alive, int payload_len,
++         CompletionOnceCallback cb, int rv) {
++        if (cb) {
++          std::move(cb).Run(rv < 0 ? rv : payload_len);
++        }
++      },
++      framed, buf_len, std::move(callback));
++
++  const int rv = inner_->SendTo(framed.get(), header_size + buf_len, relay_,
++                                std::move(on_done));
++  if (rv == ERR_IO_PENDING) {
++    return rv;
++  }
++  return rv < 0 ? rv : buf_len;
++}
++
++int SOCKS5UDPSocket::SendTo(IOBuffer* buf,
++                            int buf_len,
++                            const IPEndPoint& address,
++                            CompletionOnceCallback callback) {
++  if (association_error_ != OK) {
++    return association_error_;
++  }
++  if (!buf || buf_len < 0 || buf_len > kMaxUdpPayloadLen) {
++    return ERR_INVALID_ARGUMENT;
++  }
++  if (!address.address().IsValid() || address.port() == 0) {
++    return ERR_ADDRESS_INVALID;
++  }
++  if (!associated_) {
++    if (pending_.size() >= kMaxPendingSends) {
++      return ERR_INSUFFICIENT_RESOURCES;
++    }
++    pending_.emplace_back(scoped_refptr<IOBuffer>(buf), buf_len, address,
++                          std::move(callback));
++    return ERR_IO_PENDING;
++  }
++  return SendFramed(buf, buf_len, address, std::move(callback));
++}
++
++int SOCKS5UDPSocket::RecvFrom(IOBuffer* buf,
++                              int buf_len,
++                              IPEndPoint* address,
++                              CompletionOnceCallback callback) {
++  if (association_error_ != OK) {
++    return association_error_;
++  }
++  if (!buf || buf_len <= 0 || buf_len > 65536) {
++    return ERR_INVALID_ARGUMENT;
++  }
++  recv_buf_ = buf;
++  recv_buf_len_ = buf_len;
++  recv_address_ = address;
++  recv_callback_ = std::move(callback);
++  framed_recv_buf_ =
++      base::MakeRefCounted<IOBufferWithSize>(buf_len + kHeaderOverheadIPv6);
++
++  const int rv = DoInnerRecv();
++  if (rv == ERR_IO_PENDING) {
++    return rv;
++  }
++  recv_callback_.Reset();
++  return rv;
++}
++
++int SOCKS5UDPSocket::DoInnerRecv() {
++  constexpr int kMaxDroppedSyncPackets = 32;
++  for (int i = 0; i < kMaxDroppedSyncPackets; ++i) {
++    if (association_error_ != OK) {
++      ResetRecvState();
++      return association_error_;
++    }
++    const int rv = inner_->RecvFrom(
++        framed_recv_buf_.get(), framed_recv_buf_->size(), &relay_seen_,
++        base::BindOnce(&SOCKS5UDPSocket::OnRecvComplete,
++                       weak_factory_.GetWeakPtr()));
++    if (rv == ERR_IO_PENDING) {
++      return ERR_IO_PENDING;
++    }
++    if (rv <= 0) {
++      ResetRecvState();
++      return rv;
++    }
++    std::optional<int> stripped = TryStripDatagram(rv);
++    if (!stripped.has_value()) {
++      // Spoofed source or malformed SOCKS5 UDP header: drop and keep reading.
++      continue;
++    }
++    ResetRecvState();
++    return *stripped;
++  }
++  ResetRecvState();
++  return ERR_CONNECTION_RESET;
++}
++
++void SOCKS5UDPSocket::OnRecvComplete(int result) {
++  if (association_error_ != OK) {
++    CompletionOnceCallback cb = std::move(recv_callback_);
++    ResetRecvState();
++    if (cb) {
++      std::move(cb).Run(association_error_);
++    }
++    return;
++  }
++  int final_rv = result;
++  if (result > 0) {
++    std::optional<int> stripped = TryStripDatagram(result);
++    if (!stripped.has_value()) {
++      // Drop spoofed or malformed datagram and re-arm receive loop.
++      final_rv = DoInnerRecv();
++      if (final_rv == ERR_IO_PENDING) {
++        return;
++      }
++    } else {
++      ResetRecvState();
++      final_rv = *stripped;
++    }
++  } else {
++    ResetRecvState();
++  }
++  CompletionOnceCallback cb = std::move(recv_callback_);
++  if (cb) {
++    std::move(cb).Run(final_rv);
++  }
++}
++
++std::optional<int> SOCKS5UDPSocket::TryStripDatagram(int result) {
++  if (!associated_ || relay_seen_ != relay_) {
++    return std::nullopt;
++  }
++  IPEndPoint source;
++  const size_t offset = ParseHeader(
++      framed_recv_buf_->span().first(static_cast<size_t>(result)), &source);
++  if (offset == 0u) {
++    return std::nullopt;
++  }
++  const size_t payload_len = static_cast<size_t>(result) - offset;
++  if (payload_len > static_cast<size_t>(recv_buf_len_)) {
++    return ERR_MSG_TOO_BIG;
++  }
++  recv_buf_->span().copy_prefix_from(
++      framed_recv_buf_->span().subspan(offset, payload_len));
++  if (recv_address_) {
++    *recv_address_ = source;
++  }
++  return static_cast<int>(payload_len);
++}
++
++void SOCKS5UDPSocket::ResetRecvState() {
++  recv_address_ = nullptr;
++  recv_buf_.reset();
++  framed_recv_buf_.reset();
++  recv_buf_len_ = 0;
++}
++
++int SOCKS5UDPSocket::SetReceiveBufferSize(int32_t size) {
++  return inner_->SetReceiveBufferSize(size);
++}
++int SOCKS5UDPSocket::SetSendBufferSize(int32_t size) {
++  return inner_->SetSendBufferSize(size);
++}
++void SOCKS5UDPSocket::AllowAddressReuse() {
++  inner_->AllowAddressReuse();
++}
++void SOCKS5UDPSocket::AllowBroadcast() {
++  inner_->AllowBroadcast();
++}
++void SOCKS5UDPSocket::AllowAddressSharingForMulticast() {
++  inner_->AllowAddressSharingForMulticast();
++}
++int SOCKS5UDPSocket::JoinGroup(const IPAddress& /*group_address*/) const {
++  return ERR_NOT_IMPLEMENTED;
++}
++int SOCKS5UDPSocket::LeaveGroup(const IPAddress& /*group_address*/) const {
++  return ERR_NOT_IMPLEMENTED;
++}
++int SOCKS5UDPSocket::SetMulticastInterface(uint32_t /*interface_index*/) {
++  return ERR_NOT_IMPLEMENTED;
++}
++int SOCKS5UDPSocket::SetMulticastTimeToLive(int /*time_to_live*/) {
++  return ERR_NOT_IMPLEMENTED;
++}
++int SOCKS5UDPSocket::SetMulticastLoopbackMode(bool /*loopback*/) {
++  return ERR_NOT_IMPLEMENTED;
++}
++int SOCKS5UDPSocket::SetDiffServCodePoint(DiffServCodePoint dscp) {
++  return inner_->SetDiffServCodePoint(dscp);
++}
++void SOCKS5UDPSocket::DetachFromThread() {
++  inner_->DetachFromThread();
++}
++void SOCKS5UDPSocket::Close() {
++  weak_factory_.InvalidateWeakPtrs();
++  associated_ = false;
++  association_error_ = ERR_ABORTED;
++  control_read_buf_.reset();
++  recv_callback_.Reset();
++  ResetRecvState();
++  FlushPending(ERR_ABORTED);
++  if (control_) {
++    control_->Disconnect();
++  }
++  if (transport_) {
++    transport_->Disconnect();
++  }
++  inner_->Close();
++}
++int SOCKS5UDPSocket::GetPeerAddress(IPEndPoint* address) const {
++  return inner_->GetPeerAddress(address);
++}
++int SOCKS5UDPSocket::GetLocalAddress(IPEndPoint* address) const {
++  return inner_->GetLocalAddress(address);
++}
++void SOCKS5UDPSocket::UseNonBlockingIO() {
++  inner_->UseNonBlockingIO();
++}
++int SOCKS5UDPSocket::SetDoNotFragment() {
++  return inner_->SetDoNotFragment();
++}
++int SOCKS5UDPSocket::SetRecvTos() {
++  return inner_->SetRecvTos();
++}
++int SOCKS5UDPSocket::SetTos(DiffServCodePoint dscp, EcnCodePoint ecn) {
++  return inner_->SetTos(dscp, ecn);
++}
++void SOCKS5UDPSocket::SetMsgConfirm(bool confirm) {
++  inner_->SetMsgConfirm(confirm);
++}
++const NetLogWithSource& SOCKS5UDPSocket::NetLog() const {
++  return inner_->NetLog();
++}
++DscpAndEcn SOCKS5UDPSocket::GetLastTos() const {
++  return inner_->GetLastTos();
++}
++
++}  // namespace net
+diff --git a/net/socket/socks5_udp_socket.h b/net/socket/socks5_udp_socket.h
+new file mode 100644
+--- /dev/null
++++ b/net/socket/socks5_udp_socket.h
+@@ -0,0 +1,143 @@
++// Copyright 2026 gador Authors.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef NET_SOCKET_SOCKS5_UDP_SOCKET_H_
++#define NET_SOCKET_SOCKS5_UDP_SOCKET_H_
++
++#include <stdint.h>
++
++#include <memory>
++#include <optional>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "net/base/completion_once_callback.h"
++#include "net/base/host_port_pair.h"
++#include "net/base/ip_endpoint.h"
++#include "net/base/net_export.h"
++#include "net/socket/datagram_server_socket.h"
++#include "net/socket/socks5_client_socket.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++
++namespace net {
++
++class IOBuffer;
++class IOBufferWithSize;
++class StreamSocket;
++
++// Gador #5: RFC 1928 §7 SOCKS5 UDP ASSOCIATE decorator over DatagramServerSocket.
++// Starts the TCP control association asynchronously inside Listen(), queues
++// SendTo() datagrams until the relay endpoint arrives, and frames/strips the
++// per-datagram SOCKS5 UDP header (RSV FRAG ATYP DST.ADDR DST.PORT).
++class NET_EXPORT SOCKS5UDPSocket : public DatagramServerSocket {
++ public:
++  SOCKS5UDPSocket(std::unique_ptr<DatagramServerSocket> inner,
++                  std::unique_ptr<StreamSocket> control_socket,
++                  const HostPortPair& proxy,
++                  const NetworkTrafficAnnotationTag& traffic_annotation);
++
++  SOCKS5UDPSocket(const SOCKS5UDPSocket&) = delete;
++  SOCKS5UDPSocket& operator=(const SOCKS5UDPSocket&) = delete;
++
++  ~SOCKS5UDPSocket() override;
++
++  static constexpr int kHeaderOverheadIPv4 = 10;
++  static constexpr int kHeaderOverheadIPv6 = 22;
++  static constexpr int kMaxUdpPayloadLen = 65507;
++  static constexpr size_t kMaxPendingSends = 64;
++
++  bool associated() const { return associated_; }
++
++  // DatagramServerSocket:
++  int Listen(const IPEndPoint& address) override;
++  int RecvFrom(IOBuffer* buf,
++               int buf_len,
++               IPEndPoint* address,
++               CompletionOnceCallback callback) override;
++  int SendTo(IOBuffer* buf,
++             int buf_len,
++             const IPEndPoint& address,
++             CompletionOnceCallback callback) override;
++  int SetReceiveBufferSize(int32_t size) override;
++  int SetSendBufferSize(int32_t size) override;
++  void AllowAddressReuse() override;
++  void AllowBroadcast() override;
++  void AllowAddressSharingForMulticast() override;
++  int JoinGroup(const IPAddress& group_address) const override;
++  int LeaveGroup(const IPAddress& group_address) const override;
++  int SetMulticastInterface(uint32_t interface_index) override;
++  int SetMulticastTimeToLive(int time_to_live) override;
++  int SetMulticastLoopbackMode(bool loopback) override;
++  int SetDiffServCodePoint(DiffServCodePoint dscp) override;
++  void DetachFromThread() override;
++
++  // DatagramSocket:
++  void Close() override;
++  int GetPeerAddress(IPEndPoint* address) const override;
++  int GetLocalAddress(IPEndPoint* address) const override;
++  void UseNonBlockingIO() override;
++  int SetDoNotFragment() override;
++  int SetRecvTos() override;
++  int SetTos(DiffServCodePoint dscp, EcnCodePoint ecn) override;
++  void SetMsgConfirm(bool confirm) override;
++  const NetLogWithSource& NetLog() const override;
++  DscpAndEcn GetLastTos() const override;
++
++ private:
++  struct PendingSend {
++    PendingSend(scoped_refptr<IOBuffer> buf,
++                int buf_len,
++                const IPEndPoint& address,
++                CompletionOnceCallback callback);
++    PendingSend(PendingSend&&);
++    ~PendingSend();
++
++    scoped_refptr<IOBuffer> buf;
++    int buf_len;
++    IPEndPoint address;
++    CompletionOnceCallback callback;
++  };
++
++  void OnTransportConnected(int result);
++  void OnAssociateComplete(int result);
++  void StartControlMonitor();
++  void OnControlReadComplete(int result);
++  void TerminateAssociation(int error);
++  void FlushPending(int result);
++  int SendFramed(IOBuffer* buf,
++                 int buf_len,
++                 const IPEndPoint& address,
++                 CompletionOnceCallback callback);
++  int DoInnerRecv();
++  void OnRecvComplete(int result);
++  std::optional<int> TryStripDatagram(int result);
++  void ResetRecvState();
++
++  std::unique_ptr<DatagramServerSocket> inner_;
++  std::unique_ptr<StreamSocket> transport_;
++  std::unique_ptr<SOCKS5ClientSocket> control_;
++  scoped_refptr<IOBufferWithSize> control_read_buf_;
++  HostPortPair proxy_;
++  NetworkTrafficAnnotationTag traffic_annotation_;
++
++  bool associated_ = false;
++  int association_error_ = OK;
++  IPEndPoint relay_;
++  std::vector<PendingSend> pending_;
++
++  scoped_refptr<IOBuffer> recv_buf_;
++  int recv_buf_len_ = 0;
++  raw_ptr<IPEndPoint> recv_address_ = nullptr;
++  CompletionOnceCallback recv_callback_;
++  scoped_refptr<IOBufferWithSize> framed_recv_buf_;
++  IPEndPoint relay_seen_;
++
++  base::WeakPtrFactory<SOCKS5UDPSocket> weak_factory_{this};
++};
++
++}  // namespace net
++
++#endif  // NET_SOCKET_SOCKS5_UDP_SOCKET_H_
+diff --git a/services/network/p2p/socket_udp.cc b/services/network/p2p/socket_udp.cc
+--- a/services/network/p2p/socket_udp.cc
++++ b/services/network/p2p/socket_udp.cc
+@@ -17,9 +17,21 @@
+ #include "build/build_config.h"
+ #include "net/base/backoff_entry.h"
+ #include "net/base/io_buffer.h"
++#include "base/command_line.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "net/base/address_list.h"
++#include "net/base/host_port_pair.h"
++#include "net/base/ip_address.h"
++#include "net/base/ip_endpoint.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/port_util.h"
+ #include "net/log/net_log_source.h"
++#include "net/socket/socks5_udp_socket.h"
++#include "net/socket/tcp_client_socket.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
+ #include "services/network/p2p/socket_throttler.h"
+ #include "services/network/public/cpp/p2p_socket_type.h"
+ #include "services/network/public/mojom/p2p.mojom.h"
+@@ -107,6 +119,115 @@
+   return "";
+ }
+ 
++constexpr net::NetworkTrafficAnnotationTag kGadorSocks5UdpControlAnnotation =
++    net::DefineNetworkTrafficAnnotation("gador_socks5_udp_control", R"(
++        semantics {
++          sender: "Gador SOCKS5 UDP Relay"
++          description:
++            "Opens a SOCKS5 UDP ASSOCIATE control connection when --socks5-udp "
++            "and --proxy-server=socks5://ip:port are configured."
++          trigger:
++            "WebRTC P2P UDP socket allocation while SOCKS5 UDP relay is enabled."
++          data: "RFC 1928 SOCKS5 UDP ASSOCIATE handshake. No page content."
++          destination: OTHER
++          destination_other: "User-configured SOCKS5 proxy."
++        }
++        policy {
++          cookies_allowed: NO
++          setting: "Opt-in via --socks5-udp and --proxy-server."
++          policy_exception_justification: "Controlled by explicit proxy flags."
++        })");
++
++struct GadorSocks5UdpConfig {
++  bool enabled = false;
++  std::optional<net::IPEndPoint> relay;
++};
++
++std::optional<net::IPEndPoint> ParseGadorSocks5Endpoint(
++    std::string_view raw_spec) {
++  for (std::string_view entry :
++       base::SplitStringPiece(raw_spec, ";,", base::TRIM_WHITESPACE,
++                              base::SPLIT_WANT_NONEMPTY)) {
++    std::string_view s = entry;
++    // Strip optional scheme= prefix in multi-proxy lists (e.g. "socks5=..." or
++    // "socks=...").
++    if (const size_t eq = s.find('='); eq != std::string_view::npos) {
++      std::string_view lhs = base::TrimWhitespaceASCII(s.substr(0, eq),
++                                                       base::TRIM_ALL);
++      if (base::EqualsCaseInsensitiveASCII(lhs, "socks") ||
++          base::EqualsCaseInsensitiveASCII(lhs, "socks5") ||
++          base::EqualsCaseInsensitiveASCII(lhs, "socks5h")) {
++        s = base::TrimWhitespaceASCII(s.substr(eq + 1), base::TRIM_ALL);
++      } else {
++        continue;
++      }
++    }
++
++    // Require or strip socks5:// / socks5h:// / socks:// scheme.
++    if (base::StartsWith(s, "socks5://", base::CompareCase::INSENSITIVE_ASCII)) {
++      s.remove_prefix(9);
++    } else if (base::StartsWith(s, "socks5h://",
++                                base::CompareCase::INSENSITIVE_ASCII)) {
++      s.remove_prefix(10);
++    } else if (base::StartsWith(s, "socks://",
++                                base::CompareCase::INSENSITIVE_ASCII)) {
++      s.remove_prefix(8);
++    } else if (s.find("://") != std::string_view::npos) {
++      // Non-SOCKS5 scheme (e.g., http://, https://)
++      continue;
++    } else if (entry.find('=') == std::string_view::npos) {
++      // Bare host:port without socks5:// or socks5= is not a SOCKS5 spec.
++      continue;
++    }
++
++    // Strip optional path suffix and userinfo prefix.
++    if (const size_t slash = s.find('/'); slash != std::string_view::npos) {
++      s = s.substr(0, slash);
++    }
++    if (const size_t at = s.rfind('@'); at != std::string_view::npos) {
++      s = s.substr(at + 1);
++    }
++    const size_t colon = s.rfind(':');
++    if (colon == std::string_view::npos) {
++      continue;
++    }
++    int port = 0;
++    if (!base::StringToInt(s.substr(colon + 1), &port) || port <= 0 ||
++        port > 65535) {
++      continue;
++    }
++    std::string_view host = s.substr(0, colon);
++    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
++      host = host.substr(1, host.size() - 2);
++    }
++    net::IPAddress address;
++    if (base::EqualsCaseInsensitiveASCII(host, "localhost")) {
++      address = net::IPAddress::IPv4Localhost();
++    } else if (!address.AssignFromIPLiteral(host)) {
++      continue;
++    }
++    return net::IPEndPoint(address, static_cast<uint16_t>(port));
++  }
++  return std::nullopt;
++}
++
++const GadorSocks5UdpConfig& GetGadorSocks5UdpConfig() {
++  static const base::NoDestructor<GadorSocks5UdpConfig> config([]() {
++    GadorSocks5UdpConfig cfg;
++    const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++    if (!cmd || !cmd->HasSwitch("socks5-udp")) {
++      return cfg;
++    }
++    cfg.enabled = true;
++    if (cmd->HasSwitch("proxy-server")) {
++      cfg.relay =
++          ParseGadorSocks5Endpoint(cmd->GetSwitchValueASCII("proxy-server"));
++    }
++    return cfg;
++  }());
++  return *config;
++}
++
+ std::unique_ptr<net::DatagramServerSocket> DefaultSocketFactory(
+     net::NetLog* net_log) {
+   net::UDPServerSocket* socket =
+@@ -115,7 +236,27 @@
+   socket->UseNonBlockingIO();
+ #endif
+ 
+-  return base::WrapUnique(socket);
++  std::unique_ptr<net::DatagramServerSocket> inner = base::WrapUnique(socket);
++  const GadorSocks5UdpConfig& cfg = GetGadorSocks5UdpConfig();
++  if (!cfg.enabled) {
++    return inner;
++  }
++  // Fail-closed: when --socks5-udp is explicitly enabled but --proxy-server
++  // cannot be parsed into a SOCKS5 relay endpoint, never fall back to raw UDP.
++  if (!cfg.relay.has_value()) {
++    LOG(WARNING) << "[gador] --socks5-udp enabled without a valid SOCKS5 "
++                    "endpoint in --proxy-server; failing closed.";
++    return std::make_unique<net::SOCKS5UDPSocket>(
++        std::move(inner), /*control_socket=*/nullptr, net::HostPortPair(),
++        kGadorSocks5UdpControlAnnotation);
++  }
++  auto control = std::make_unique<net::TCPClientSocket>(
++      net::AddressList(cfg.relay.value()), nullptr, nullptr, net_log,
++      net::NetLogSource(), net::handles::kInvalidNetworkHandle);
++  return std::make_unique<net::SOCKS5UDPSocket>(
++      std::move(inner), std::move(control),
++      net::HostPortPair::FromIPEndPoint(cfg.relay.value()),
++      kGadorSocks5UdpControlAnnotation);
+ }
+ 
+ webrtc::EcnMarking GetEcnMarking(net::DscpAndEcn tos) {

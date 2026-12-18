@@ -1,0 +1,191 @@
+diff --git a/third_party/blink/renderer/core/frame/local_dom_window.cc b/third_party/blink/renderer/core/frame/local_dom_window.cc
+--- a/third_party/blink/renderer/core/frame/local_dom_window.cc
++++ b/third_party/blink/renderer/core/frame/local_dom_window.cc
+@@ -107,6 +107,7 @@
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/frame/viewport_data.h"
+ #include "third_party/blink/renderer/core/frame/visual_viewport.h"
++#include "third_party/blink/renderer/core/fullscreen/fullscreen.h"
+ #include "third_party/blink/renderer/core/html/custom/custom_element_registry.h"
+ #include "third_party/blink/renderer/core/html/custom/custom_element_registry_assignment.h"
+ #include "third_party/blink/renderer/core/html/forms/form_controller.h"
+@@ -1692,6 +1693,28 @@
+   return GetFrame()->GetPage()->AlwaysOnTopPopup();
+ }
+ 
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
++namespace {
++// Gador #3: offscreen AgentOffscreenHost windows have no OS window frame, so
++// RootWindowRect matches the viewport and sits at (0, 0). Exclude real
++// fullscreen documents and headed windows so only frameless offscreen hosts
++// receive synthetic desktop chrome dimensions bounded by screen avail area.
++bool IsFramelessOffscreenWindow(const LocalDOMWindow& window,
++                                ChromeClient& chrome_client,
++                                LocalFrame& frame) {
++  if (window.document() &&
++      Fullscreen::FullscreenElementFrom(*window.document())) {
++    return false;
++  }
++  const gfx::Rect root_rect = chrome_client.RootWindowRect(frame);
++  const int iw = window.innerWidth();
++  const int ih = window.innerHeight();
++  return iw > 0 && ih > 0 && root_rect.width() <= iw &&
++         root_rect.height() <= ih;
++}
++}  // namespace
++#endif
++
+ int LocalDOMWindow::outerHeight() const {
+   if (!GetFrame()) {
+     return 0;
+@@ -1721,6 +1744,14 @@
+     height = static_cast<int>(lroundf(
+         height * chrome_client.GetScreenInfo(*frame).text_scale_multiplier));
+   }
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
++  if (IsFramelessOffscreenWindow(*this, chrome_client, *frame)) {
++    const int ih = innerHeight();
++    const int avail_h = chrome_client.GetScreenInfo(*frame).available_rect.height();
++    const int synth = ih + 88;
++    return (avail_h > ih && synth > avail_h) ? avail_h : synth;
++  }
++#endif
+   return height;
+ }
+ 
+@@ -1753,6 +1784,14 @@
+     width = static_cast<int>(lroundf(
+         width * chrome_client.GetScreenInfo(*frame).text_scale_multiplier));
+   }
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
++  if (IsFramelessOffscreenWindow(*this, chrome_client, *frame)) {
++    const int iw = innerWidth();
++    const int avail_w = chrome_client.GetScreenInfo(*frame).available_rect.width();
++    const int synth = iw + 16;
++    return (avail_w > iw && synth > avail_w) ? avail_w : synth;
++  }
++#endif
+   return width;
+ }
+ 
+@@ -1829,6 +1868,15 @@
+     screenX = static_cast<int>(lroundf(
+         screenX * chrome_client.GetScreenInfo(*frame).text_scale_multiplier));
+   }
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
++  if (screenX == 0 && IsFramelessOffscreenWindow(*this, chrome_client, *frame)) {
++    const int avail_w = chrome_client.GetScreenInfo(*frame).available_rect.width();
++    const int room = avail_w - outerWidth();
++    if (room > 0) {
++      return room >= 24 ? 24 : room / 2;
++    }
++  }
++#endif
+   return screenX;
+ }
+ 
+@@ -1854,6 +1902,15 @@
+     screenY = static_cast<int>(lroundf(
+         screenY * chrome_client.GetScreenInfo(*frame).text_scale_multiplier));
+   }
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
++  if (screenY == 0 && IsFramelessOffscreenWindow(*this, chrome_client, *frame)) {
++    const int avail_h = chrome_client.GetScreenInfo(*frame).available_rect.height();
++    const int room = avail_h - outerHeight();
++    if (room > 0) {
++      return room >= 24 ? 24 : room / 2;
++    }
++  }
++#endif
+   return screenY;
+ }
+ 
+diff --git a/third_party/blink/renderer/modules/quota/storage_manager.cc b/third_party/blink/renderer/modules/quota/storage_manager.cc
+--- a/third_party/blink/renderer/modules/quota/storage_manager.cc
++++ b/third_party/blink/renderer/modules/quota/storage_manager.cc
+@@ -4,6 +4,10 @@
+ 
+ #include "third_party/blink/renderer/modules/quota/storage_manager.h"
+ 
++#include <algorithm>
++#include <cstdlib>
++
++#include "base/strings/string_number_conversions.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "third_party/blink/public/mojom/permissions/permission_status.mojom-blink.h"
+ #include "third_party/blink/public/mojom/quota/quota_types.mojom-blink.h"
+@@ -68,9 +72,37 @@
+     return;
+   }
+ 
++  // Gador #2: normalize OTR/ephemeral storage quota ceilings so private/scoped
++  // AgentSpaces do not expose an abnormally tiny incognito quota while keeping
++  // disk isolation intact. Cached once per renderer process (zero timing tell).
++  static const int64_t kQuotaFloorBytes = []() -> int64_t {
++    constexpr int64_t kDefaultFloorBytes = int64_t{32} * 1024 * 1024 * 1024;
++    constexpr uint64_t kMaxQuotaMb = uint64_t{1024} * 1024;  // 1 TiB cap
++    if (const char* env = std::getenv("GADOR_STORAGE_QUOTA_MB"); env && *env) {
++      uint64_t mb = 0;
++      if (base::StringToUint64(env, &mb)) {
++        if (mb == 0) {
++          return 0;  // Explicit opt-out
++        }
++        if (mb <= kMaxQuotaMb) {
++          return static_cast<int64_t>(mb) * 1024 * 1024;
++        }
++      }
++    }
++    return kDefaultFloorBytes;
++  }();
++  constexpr int64_t kOtrQuotaDetectCeilingBytes =
++      int64_t{16} * 1024 * 1024 * 1024;
++  int64_t effective_quota = quota_in_bytes;
++  if (kQuotaFloorBytes > 0 && effective_quota > 0 &&
++      effective_quota <= kOtrQuotaDetectCeilingBytes) {
++    effective_quota = std::max(effective_quota, kQuotaFloorBytes);
++  }
++  effective_quota = std::max(effective_quota, usage_in_bytes);
++
+   StorageEstimate* estimate = StorageEstimate::Create();
+   estimate->setUsage(usage_in_bytes);
+-  estimate->setQuota(quota_in_bytes);
++  estimate->setQuota(effective_quota);
+ 
+   // We only want to show usage details for systems that are used by the app,
+   // this way we do not create any web compatibility issues by unecessarily
+diff --git a/ui/ozone/platform/headless/headless_screen.cc b/ui/ozone/platform/headless/headless_screen.cc
+--- a/ui/ozone/platform/headless/headless_screen.cc
++++ b/ui/ozone/platform/headless/headless_screen.cc
+@@ -42,8 +42,13 @@
+ // See //components/headless/screen_info/README.md for more details.
+ 
+ // Ozone/headless display defaults.
++// Gador #3: default headless display to a realistic desktop 1920x1080 screen
++// with 40px bottom taskbar work-area inset so JS window.screen and CSS
++// matchMedia(device-width/device-height) remain 100% coherent. Explicit
++// --screen-info or --ozone-override-screen-size switches still take precedence.
+ constexpr float kHeadlessDisplayScale = 1.0f;
+-constexpr gfx::Size kHeadlessDisplaySize(1, 1);
++constexpr gfx::Size kHeadlessDisplaySize(1920, 1080);
++constexpr int kHeadlessTaskbarInsetBottom = 40;
+ 
+ // Parse comma-separated screen width and height.
+ bool ParseScreenSize(const std::string& screen_size, int* width, int* height) {
+@@ -89,8 +94,16 @@
+     CHECK(screen_info_or_error.has_value()) << screen_info_or_error.error();
+     screen_info = screen_info_or_error.value();
+   } else {
++    const gfx::Rect bounds = GetHeadlessDisplayBounds();
++    gfx::Insets work_area_insets;
++    if (!command_line.HasSwitch(switches::kOzoneOverrideScreenSize) &&
++        bounds.height() > kHeadlessTaskbarInsetBottom) {
++      work_area_insets =
++          gfx::Insets::TLBR(0, 0, kHeadlessTaskbarInsetBottom, 0);
++    }
+     screen_info.push_back(
+-        HeadlessScreenInfo({.bounds = GetHeadlessDisplayBounds(),
++        HeadlessScreenInfo({.bounds = bounds,
++                            .work_area_insets = work_area_insets,
+                             .device_pixel_ratio = kHeadlessDisplayScale}));
+   }
+   return screen_info;

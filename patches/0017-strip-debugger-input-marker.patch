@@ -1,0 +1,94 @@
+--- a/content/common/input/synthetic_mouse_driver.cc
++++ b/content/common/input/synthetic_mouse_driver.cc
+@@ -54,8 +54,7 @@
+   click_count_ = ComputeClickCount(timestamp, pressed_button, x, y);
+   int modifiers =
+       SyntheticPointerActionParams::GetWebMouseEventModifier(button);
+-  if (from_devtools_debugger_)
+-    key_modifiers |= blink::WebInputEvent::kFromDebugger;
++  // Gador #1: omit kFromDebugger on synthetic mouse gesture events.
+   mouse_event_ = blink::SyntheticWebMouseEventBuilder::Build(
+       blink::WebInputEvent::Type::kMouseDown, x, y,
+       modifiers | key_modifiers | last_modifiers_, mouse_event_.pointer_type);
+@@ -88,8 +87,7 @@
+   DCHECK_EQ(index, 0);
+   int button_modifiers =
+       SyntheticPointerActionParams::GetWebMouseEventModifier(button);
+-  if (from_devtools_debugger_)
+-    key_modifiers |= blink::WebInputEvent::kFromDebugger;
++  // Gador #1: omit kFromDebugger on synthetic mouse gesture events.
+   mouse_event_ = blink::SyntheticWebMouseEventBuilder::Build(
+       blink::WebInputEvent::Type::kMouseMove, x, y,
+       button_modifiers | key_modifiers | last_modifiers_,
+@@ -120,8 +118,7 @@
+     SyntheticPointerActionParams::Button button,
+     int key_modifiers) {
+   DCHECK_EQ(index, 0);
+-  if (from_devtools_debugger_)
+-    key_modifiers |= blink::WebInputEvent::kFromDebugger;
++  // Gador #1: omit kFromDebugger on synthetic mouse gesture events.
+   mouse_event_ = blink::SyntheticWebMouseEventBuilder::Build(
+       blink::WebInputEvent::Type::kMouseUp, mouse_event_.PositionInWidget().x(),
+       mouse_event_.PositionInWidget().y(), key_modifiers | last_modifiers_,
+--- a/content/common/input/synthetic_smooth_move_gesture.cc
++++ b/content/common/input/synthetic_smooth_move_gesture.cc
+@@ -305,9 +305,7 @@
+     const blink::WebMouseWheelEvent::Phase phase,
+     const base::TimeTicks& timestamp,
+     int modifiers) const {
+-  if (params().from_devtools_debugger) {
+-    modifiers |= blink::WebInputEvent::kFromDebugger;
+-  }
++  // Gador #1: omit kFromDebugger on synthetic smooth-move/scroll gestures.
+   blink::WebMouseWheelEvent mouse_wheel_event =
+       blink::SyntheticWebMouseWheelEventBuilder::Build(
+           0, 0, delta.x(), delta.y(), modifiers, params().granularity);
+--- a/content/common/input/synthetic_touch_driver.cc
++++ b/content/common/input/synthetic_touch_driver.cc
+@@ -53,8 +53,6 @@
+                               force, tangential_pressure, tilt_x, tilt_y);
+   touch_event_.touches[touch_index].id = index;
+   pointer_id_map_[index] = touch_index;
+-  if (from_devtools_debugger_)
+-    key_modifiers |= blink::WebInputEvent::kFromDebugger;
+   touch_event_.SetModifiers(key_modifiers);
+ }
+ 
+@@ -75,8 +73,6 @@
+   touch_event_.MovePoint(pointer_id_map_[index], x, y, width / 2.f,
+                          height / 2.f, rotation_angle, force,
+                          tangential_pressure, tilt_x, tilt_y);
+-  if (from_devtools_debugger_)
+-    key_modifiers |= blink::WebInputEvent::kFromDebugger;
+   touch_event_.SetModifiers(key_modifiers);
+ }
+ 
+@@ -86,8 +82,6 @@
+   DCHECK_GE(index, 0);
+   DCHECK(pointer_id_map_.find(index) != pointer_id_map_.end());
+   touch_event_.ReleasePoint(pointer_id_map_[index]);
+-  if (from_devtools_debugger_)
+-    key_modifiers |= blink::WebInputEvent::kFromDebugger;
+   touch_event_.SetModifiers(key_modifiers);
+   pointer_id_map_.erase(index);
+ }
+@@ -98,8 +92,6 @@
+   DCHECK_GE(index, 0);
+   DCHECK(pointer_id_map_.find(index) != pointer_id_map_.end());
+   touch_event_.CancelPoint(pointer_id_map_[index]);
+-  if (from_devtools_debugger_)
+-    key_modifiers |= blink::WebInputEvent::kFromDebugger;
+   touch_event_.SetModifiers(key_modifiers);
+   touch_event_.dispatch_type =
+       blink::WebInputEvent::DispatchType::kEventNonBlocking;
+--- a/content/common/input/synthetic_pen_driver.cc
++++ b/content/common/input/synthetic_pen_driver.cc
+@@ -17,8 +17,6 @@
+ void SyntheticPenDriver::Leave(int index) {
+   DCHECK_EQ(index, 0);
+   int modifiers = last_modifiers_;
+-  if (from_devtools_debugger_)
+-    modifiers |= blink::WebInputEvent::kFromDebugger;
+   mouse_event_ = blink::SyntheticWebMouseEventBuilder::Build(
+       blink::WebInputEvent::Type::kMouseLeave,
+       mouse_event_.PositionInWidget().x(), mouse_event_.PositionInWidget().y(),
