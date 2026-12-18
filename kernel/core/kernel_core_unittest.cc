@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "kernel/core/auth_status.h"
+#include "kernel/core/hardware_profile_policy.h"
 #include "kernel/core/kernel_state.h"
 #include "kernel/core/page_lifecycle_policy.h"
 #include "kernel/core/process_tree_memory.h"
@@ -3535,6 +3536,84 @@ void TestReentrantRequestLoginCleansUpPreviousView() {
 
 }  // namespace
 
+void TestHardwareProfilePolicyEnvAndPrivacyConfig() {
+  using agent_kernel::core::HardwareProfileOverride;
+  using agent_kernel::core::IsPrivacyShieldModuleEnabledInJson;
+  using agent_kernel::core::ParseHardwareProfileOverrideEnv;
+  using agent_kernel::core::ResolveGpcEnabledFromPrivacyConfig;
+  using agent_kernel::core::ResolveHardwareProfileFromPrivacyConfig;
+
+  // 1. 环境变量覆盖解析：合法/禁用/越界/畸形输入
+  auto off1 = ParseHardwareProfileOverrideEnv("off");
+  assert(off1.has_value() && !off1->IsActive());
+  auto off2 = ParseHardwareProfileOverrideEnv(" 0:0 ");
+  assert(off2.has_value() && !off2->IsActive());
+  auto ok = ParseHardwareProfileOverrideEnv("4:4096");
+  assert(ok.has_value() && ok->hardware_concurrency == 4 &&
+         ok->device_memory_mb == 4096);
+  auto ok_max = ParseHardwareProfileOverrideEnv("128:32768");
+  assert(ok_max.has_value() && ok_max->hardware_concurrency == 128 &&
+         ok_max->device_memory_mb == 32768);
+  assert(!ParseHardwareProfileOverrideEnv("").has_value());
+  assert(!ParseHardwareProfileOverrideEnv("0:4096").has_value());
+  assert(!ParseHardwareProfileOverrideEnv("129:4096").has_value());
+  assert(!ParseHardwareProfileOverrideEnv("4:1024").has_value());
+  assert(!ParseHardwareProfileOverrideEnv("4:65536").has_value());
+  assert(!ParseHardwareProfileOverrideEnv("4:4096:1").has_value());
+  assert(!ParseHardwareProfileOverrideEnv("abc:4096").has_value());
+
+  // 2. modules.json 模块状态判定（支持嵌套 modules 与顶层格式，畸形 fail-closed）
+  assert(IsPrivacyShieldModuleEnabledInJson(
+      R"({"modules":{"vpn":{"enabled":true},"privacy-shield":{"installed":true,"enabled":true}}})"));
+  assert(!IsPrivacyShieldModuleEnabledInJson(
+      R"({"modules":{"privacy-shield":{"installed":true,"enabled":false}}})"));
+  assert(!IsPrivacyShieldModuleEnabledInJson(
+      R"({"modules":{"privacy-shield":{"installed":false,"enabled":true}}})"));
+  assert(IsPrivacyShieldModuleEnabledInJson(
+      R"({"privacy-shield":{"enabled":true}})"));
+  assert(!IsPrivacyShieldModuleEnabledInJson(R"({"modules":{}})"));
+  assert(!IsPrivacyShieldModuleEnabledInJson(
+      R"({"modules":{"privacy-shield":{"enabled":true_junk}}})"));
+  assert(!IsPrivacyShieldModuleEnabledInJson("not-json"));
+  // 截断末尾孤立反斜杠（验证 SkipJsonString 永不越界）
+  assert(!IsPrivacyShieldModuleEnabledInJson(
+      R"({"modules":{"privacy-shield":{"enabled":true,"tail":"\)" ));
+
+  // 3. privacy-shield.json 归一化档位推导
+  assert((ResolveHardwareProfileFromPrivacyConfig(
+              R"({"level":"standard","hardwareNormalization":true})", false) ==
+          HardwareProfileOverride{0, 0}));
+  assert((ResolveHardwareProfileFromPrivacyConfig(
+              R"({"level":"off","hardwareNormalization":true})", true) ==
+          HardwareProfileOverride{0, 0}));
+  assert((ResolveHardwareProfileFromPrivacyConfig(
+              R"({"level":"strict","hardwareNormalization":false})", true) ==
+          HardwareProfileOverride{0, 0}));
+  assert((ResolveHardwareProfileFromPrivacyConfig(
+              R"({"level":"standard","hardwareNormalization":true})", true) ==
+          HardwareProfileOverride{8, 8192}));
+  assert((ResolveHardwareProfileFromPrivacyConfig(
+              R"({"level":"strict","hardwareNormalization":true})", true) ==
+          HardwareProfileOverride{4, 4096}));
+  assert((ResolveHardwareProfileFromPrivacyConfig("", true) ==
+          HardwareProfileOverride{8, 8192}));
+
+  // 4. 原生 Global Privacy Control (GPC) 开关推导
+  assert(!ResolveGpcEnabledFromPrivacyConfig(
+      R"({"level":"standard","gpcHeader":true})", false));
+  assert(!ResolveGpcEnabledFromPrivacyConfig(
+      R"({"level":"off","gpcHeader":true})", true));
+  assert(!ResolveGpcEnabledFromPrivacyConfig(
+      R"({"level":"standard","gpcHeader":false})", true));
+  assert(ResolveGpcEnabledFromPrivacyConfig(
+      R"({"level":"standard","gpcHeader":true})", true));
+  assert(ResolveGpcEnabledFromPrivacyConfig(
+      R"({"level":"strict"})", true));
+  assert(ResolveGpcEnabledFromPrivacyConfig("", true));
+
+  std::cout << "[PASS] HardwareProfilePolicy env & privacy-shield config\n";
+}
+
 int main() {
   TestFramingFragmentedAndCoalesced();
   TestP0SpaceLifecycleHotMountTakeoverDialogs();
@@ -3579,6 +3658,7 @@ int main() {
   TestHostOnlyCookieNeverLeaksToSubdomain();
   TestSpaceCreateIdentityAuthModeConflictAndCompleteLoginGate();
   TestReentrantRequestLoginCleansUpPreviousView();
+  TestHardwareProfilePolicyEnvAndPrivacyConfig();
   std::cout << "ALL C++20 KERNEL CORE TESTS PASSED.\n";
   return 0;
 }

@@ -20,6 +20,7 @@
 #include "base/values.h"
 #include "chrome/browser/agent_kernel/agent_cdp_bridge.h"
 #include "chrome/browser/agent_kernel/agent_egress_throttle.h"
+#include "chrome/browser/agent_kernel/agent_hardware_profile.h"
 #include "chrome/browser/agent_kernel/agent_space_manager.h"
 #include "chrome/browser/agent_kernel/core/auth_status.h"
 #include "chrome/browser/agent_kernel/core/page_lifecycle_policy.h"
@@ -38,6 +39,7 @@
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/agent_worker_websocket_hook.h"
 #include "content/public/browser/browser_thread.h"
+#include "content/public/browser/hardware_profile_hook.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/isolated_world_ids.h"
@@ -679,12 +681,18 @@ void ChromeBrowserMainExtraPartsAgentKernel::PostProfileInit(
     }
     content::SetAgentWorkerWebSocketBlockCallback(
         base::BindRepeating(&MaybeBlockAgentWorkerWebSocket));
+    content::SetAgentHardwareProfileCallback(
+        base::BindRepeating(&ResolveAgentHardwareProfileForContent));
+    content::SetAgentGpcEnabledCallback(
+        base::BindRepeating(&ResolveAgentGpcEnabledForContent));
   }
 }
 
 void ChromeBrowserMainExtraPartsAgentKernel::PostMainMessageLoopRun() {
   shutting_down_.store(true);
   content::SetAgentWorkerWebSocketBlockCallback({});
+  content::SetAgentHardwareProfileCallback({});
+  content::SetAgentGpcEnabledCallback({});
   FailAllPendingCdpCallsOnUiThread();
   if (space_manager_) {
     space_manager_->SetEventCallback({});

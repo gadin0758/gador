@@ -1,0 +1,523 @@
+diff --git a/chrome/browser/renderer_preferences_util.cc b/chrome/browser/renderer_preferences_util.cc
+--- a/chrome/browser/renderer_preferences_util.cc
++++ b/chrome/browser/renderer_preferences_util.cc
+@@ -28,6 +28,7 @@
+ #include "components/prefs/pref_service.h"
+ #include "components/universal_optout/features.h"
+ #include "components/universal_optout/prefs.h"
++#include "content/public/browser/hardware_profile_hook.h"
+ #include "content/public/browser/renderer_preferences_util.h"
+ #include "media/media_buildflags.h"
+ #include "third_party/blink/public/common/peerconnection/webrtc_ip_handling_policy.h"
+@@ -166,6 +167,9 @@
+     prefs->is_global_privacy_control_setting_enabled = pref_service->GetBoolean(
+         universal_optout::prefs::kUniversalOptOutEnabled);
+   }
++  if (content::RunAgentGpcEnabledCallback()) {
++    prefs->is_global_privacy_control_setting_enabled = true;
++  }
+   prefs->enable_encrypted_media =
+       pref_service->GetBoolean(prefs::kEnableEncryptedMedia);
+ 
+diff --git a/content/browser/client_hints/client_hints.cc b/content/browser/client_hints/client_hints.cc
+--- a/content/browser/client_hints/client_hints.cc
++++ b/content/browser/client_hints/client_hints.cc
+@@ -31,6 +31,7 @@
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/client_hints_controller_delegate.h"
+ #include "content/public/browser/content_browser_client.h"
++#include "content/public/browser/hardware_profile_hook.h"
+ #include "content/public/browser/host_zoom_map.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/common/content_client.h"
+@@ -238,11 +239,24 @@
+ }
+ 
+ void AddDeviceMemoryHeader(net::HttpRequestHeaders* headers,
++                           BrowserContext* context,
+                            bool use_deprecated_version = false) {
+   CHECK(headers, base::NotFatalUntil::M160);
+-  blink::ApproximatedDeviceMemory::Initialize();
+-  const float device_memory =
+-      blink::ApproximatedDeviceMemory::GetApproximatedDeviceMemory();
++  uint32_t unused_hw_concurrency = 0;
++  int64_t override_memory_mb = 0;
++  if (context) {
++    RunAgentHardwareProfileCallback(context, &unused_hw_concurrency,
++                                    &override_memory_mb);
++  }
++  float device_memory = 0.0f;
++  if (override_memory_mb > 0) {
++    device_memory =
++        blink::ApproximatedDeviceMemory::ApproximateMemoryMB(override_memory_mb);
++  } else {
++    blink::ApproximatedDeviceMemory::Initialize();
++    device_memory =
++        blink::ApproximatedDeviceMemory::GetApproximatedDeviceMemory();
++  }
+   CHECK_LT(0.0, device_memory, base::NotFatalUntil::M160);
+   SetHeaderToDouble(headers,
+                     use_deprecated_version
+@@ -877,10 +891,10 @@
+ 
+   // Add Headers
+   if (ShouldAddClientHint(data, WebClientHintsType::kDeviceMemory_DEPRECATED)) {
+-    AddDeviceMemoryHeader(headers, /*use_deprecated_version*/ true);
++    AddDeviceMemoryHeader(headers, context, /*use_deprecated_version*/ true);
+   }
+   if (ShouldAddClientHint(data, WebClientHintsType::kDeviceMemory)) {
+-    AddDeviceMemoryHeader(headers);
++    AddDeviceMemoryHeader(headers, context);
+   }
+   if (ShouldAddClientHint(data, WebClientHintsType::kDpr_DEPRECATED)) {
+     AddDPRHeader(headers, context, url, /*use_deprecated_version*/ true);
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -149,6 +149,7 @@
+ #include "content/public/browser/devtools_agent_host.h"
+ #include "content/public/browser/global_routing_id.h"
+ #include "content/public/browser/gpu_client.h"
++#include "content/public/browser/hardware_profile_hook.h"
+ #include "content/public/browser/isolated_context_util.h"
+ #include "content/public/browser/network_service_instance.h"
+ #include "content/public/browser/render_frame_host.h"
+@@ -2065,6 +2066,12 @@
+ 
+   // Call this now and not in OnProcessLaunched in case any mojo calls get
+   // dispatched before this.
++  uint32_t hardware_concurrency_override = 0;
++  int64_t device_memory_mb_override = 0;
++  RunAgentHardwareProfileCallback(GetBrowserContext(),
++                                  &hardware_concurrency_override,
++                                  &device_memory_mb_override);
++
+   uint64_t trace_id = base::Token::CreateRandom().high();
+   TRACE_EVENT("navigation", "RenderProcessHostImpl::Init",
+               perfetto::Flow::Global(trace_id));
+@@ -2073,7 +2080,7 @@
+       GetContentClient()->browser()->GetUserAgentMetadata(),
+       storage_partition_impl_->cors_exempt_header_list(),
+       GetContentClient()->browser()->GetOriginTrialsSettings(), cpu_tier,
+-      trace_id);
++      trace_id, hardware_concurrency_override, device_memory_mb_override);
+ 
+   if (run_renderer_in_process()) {
+     CHECK(g_renderer_main_thread_factory, base::NotFatalUntil::M152);
+diff --git a/content/browser/renderer_host/render_view_host_impl.cc b/content/browser/renderer_host/render_view_host_impl.cc
+--- a/content/browser/renderer_host/render_view_host_impl.cc
++++ b/content/browser/renderer_host/render_view_host_impl.cc
+@@ -70,6 +70,7 @@
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/content_browser_client.h"
+ #include "content/public/browser/context_menu_params.h"
++#include "content/public/browser/hardware_profile_hook.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_widget_host_iterator.h"
+ #include "content/public/browser/storage_partition.h"
+@@ -286,6 +287,11 @@
+       ui::Clipboard::IsSupportedClipboardBuffer(
+           ui::ClipboardBuffer::kSelection);
+ #endif
++  // Gador: propagate native privacy-shield GPC policy into every WebContents
++  // (including offscreen AgentSpaces without PrefsTabHelper).
++  if (RunAgentGpcEnabledCallback()) {
++    prefs->is_global_privacy_control_setting_enabled = true;
++  }
+   // Set the DevTools GPC override, if one is set. This takes precedence
+   // over the embedder's profile setting (see
+   // `IsGlobalPrivacyControlFeatureAndSettingEnabled()`).
+diff --git a/content/browser/renderer_preferences_util.cc b/content/browser/renderer_preferences_util.cc
+--- a/content/browser/renderer_preferences_util.cc
++++ b/content/browser/renderer_preferences_util.cc
+@@ -8,6 +8,7 @@
+ 
+ #include "content/browser/global_privacy_control_util.h"
+ #include "content/public/browser/content_browser_client.h"
++#include "content/public/browser/hardware_profile_hook.h"
+ #include "content/public/common/content_client.h"
+ #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+ 
+@@ -19,6 +20,11 @@
+   CHECK(preferences);
+   GetContentClient()->browser()->UpdateRendererPreferencesForWorker(
+       context, preferences);
++  // Gador: keep WorkerNavigator.globalPrivacyControl and Worker Sec-GPC headers
++  // strictly coherent with main frames.
++  if (RunAgentGpcEnabledCallback()) {
++    preferences->is_global_privacy_control_setting_enabled = true;
++  }
+   // Set the DevTools GPC override, if one is set. This takes precedence
+   // over the embedder's profile setting (see
+   // `IsGlobalPrivacyControlFeatureAndSettingEnabled()`).
+diff --git a/content/common/renderer.mojom b/content/common/renderer.mojom
+--- a/content/common/renderer.mojom
++++ b/content/common/renderer.mojom
+@@ -171,5 +171,7 @@
+                      array<string> cors_exempt_header_list,
+                      blink.mojom.OriginTrialsSettings? origin_trials_settings,
+                      blink.mojom.PerformanceTier cpu_performance_tier,
+-                     uint64 trace_id);
++                     uint64 trace_id,
++                     uint32 hardware_concurrency_override,
++                     int64 device_memory_mb_override);
+ };
+diff --git a/content/public/browser/BUILD.gn b/content/public/browser/BUILD.gn
+--- a/content/public/browser/BUILD.gn
++++ b/content/public/browser/BUILD.gn
+@@ -218,6 +218,8 @@
+     "gpu_utils.cc",
+     "gpu_utils.h",
+     "guest_page_holder.h",
++    "hardware_profile_hook.cc",
++    "hardware_profile_hook.h",
+     "hid_chooser.h",
+     "hid_delegate.cc",
+     "hid_delegate.h",
+diff --git a/content/public/browser/hardware_profile_hook.cc b/content/public/browser/hardware_profile_hook.cc
+new file mode 100644
+--- /dev/null
++++ b/content/public/browser/hardware_profile_hook.cc
+@@ -0,0 +1,76 @@
++// Copyright 2026 gador Authors.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/public/browser/hardware_profile_hook.h"
++
++#include <utility>
++
++#include "base/no_destructor.h"
++#include "base/synchronization/lock.h"
++#include "base/thread_annotations.h"
++
++namespace content {
++
++namespace {
++
++struct HardwareProfileHookState {
++  base::Lock lock;
++  AgentHardwareProfileCallback hardware_callback GUARDED_BY(lock);
++  AgentGpcEnabledCallback gpc_callback GUARDED_BY(lock);
++};
++
++HardwareProfileHookState& GetHookState() {
++  static base::NoDestructor<HardwareProfileHookState> state;
++  return *state;
++}
++
++}  // namespace
++
++void SetAgentHardwareProfileCallback(AgentHardwareProfileCallback callback) {
++  auto& state = GetHookState();
++  base::AutoLock auto_lock(state.lock);
++  state.hardware_callback = std::move(callback);
++}
++
++void RunAgentHardwareProfileCallback(BrowserContext* browser_context,
++                                     uint32_t* hardware_concurrency,
++                                     int64_t* device_memory_mb) {
++  if (hardware_concurrency) {
++    *hardware_concurrency = 0;
++  }
++  if (device_memory_mb) {
++    *device_memory_mb = 0;
++  }
++  AgentHardwareProfileCallback cb;
++  {
++    auto& state = GetHookState();
++    base::AutoLock auto_lock(state.lock);
++    cb = state.hardware_callback;
++  }
++  if (!cb) {
++    return;
++  }
++  cb.Run(browser_context, hardware_concurrency, device_memory_mb);
++}
++
++void SetAgentGpcEnabledCallback(AgentGpcEnabledCallback callback) {
++  auto& state = GetHookState();
++  base::AutoLock auto_lock(state.lock);
++  state.gpc_callback = std::move(callback);
++}
++
++bool RunAgentGpcEnabledCallback() {
++  AgentGpcEnabledCallback cb;
++  {
++    auto& state = GetHookState();
++    base::AutoLock auto_lock(state.lock);
++    cb = state.gpc_callback;
++  }
++  if (!cb) {
++    return false;
++  }
++  return cb.Run();
++}
++
++}  // namespace content
+diff --git a/content/public/browser/hardware_profile_hook.h b/content/public/browser/hardware_profile_hook.h
+new file mode 100644
+--- /dev/null
++++ b/content/public/browser/hardware_profile_hook.h
+@@ -0,0 +1,39 @@
++// Copyright 2026 gador Authors.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_PUBLIC_BROWSER_HARDWARE_PROFILE_HOOK_H_
++#define CONTENT_PUBLIC_BROWSER_HARDWARE_PROFILE_HOOK_H_
++
++#include <cstdint>
++
++#include "base/functional/callback.h"
++#include "content/common/content_export.h"
++
++namespace content {
++
++class BrowserContext;
++
++using AgentHardwareProfileCallback = base::RepeatingCallback<void(
++    BrowserContext* browser_context,
++    uint32_t* hardware_concurrency,
++    int64_t* device_memory_mb)>;
++
++using AgentGpcEnabledCallback = base::RepeatingCallback<bool()>;
++
++CONTENT_EXPORT void SetAgentHardwareProfileCallback(
++    AgentHardwareProfileCallback callback);
++
++CONTENT_EXPORT void RunAgentHardwareProfileCallback(
++    BrowserContext* browser_context,
++    uint32_t* hardware_concurrency,
++    int64_t* device_memory_mb);
++
++CONTENT_EXPORT void SetAgentGpcEnabledCallback(
++    AgentGpcEnabledCallback callback);
++
++CONTENT_EXPORT bool RunAgentGpcEnabledCallback();
++
++}  // namespace content
++
++#endif  // CONTENT_PUBLIC_BROWSER_HARDWARE_PROFILE_HOOK_H_
+diff --git a/content/renderer/render_thread_impl.cc b/content/renderer/render_thread_impl.cc
+--- a/content/renderer/render_thread_impl.cc
++++ b/content/renderer/render_thread_impl.cc
+@@ -139,6 +139,7 @@
+ #include "services/viz/public/cpp/gpu/gpu.h"
+ #include "skia/ext/font_utils.h"
+ #include "skia/ext/skia_memory_dump_provider.h"
++#include "third_party/blink/public/common/device_memory/approximated_device_memory.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/origin_trials/origin_trials_settings_provider.h"
+ #include "third_party/blink/public/common/page/launching_process_state.h"
+@@ -858,11 +859,16 @@
+     const std::vector<std::string>& cors_exempt_header_list,
+     blink::mojom::OriginTrialsSettingsPtr origin_trials_settings,
+     blink::mojom::PerformanceTier cpu_performance_tier,
+-    uint64_t trace_id) {
++    uint64_t trace_id,
++    uint32_t hardware_concurrency_override,
++    int64_t device_memory_mb_override) {
+   TRACE_EVENT("navigation", "RenderThreadImpl::InitializeRenderer",
+               perfetto::TerminatingFlow::Global(trace_id));
+   DCHECK(user_agent_.IsNull());
+ 
++  blink::ApproximatedDeviceMemory::SetHardwareProfileOverrideForProcess(
++      hardware_concurrency_override, device_memory_mb_override);
++
+   user_agent_ = WebString::FromUtf8(user_agent);
+   GetContentClient()->renderer()->DidSetUserAgent(user_agent);
+   user_agent_metadata_ = user_agent_metadata;
+diff --git a/third_party/blink/common/device_memory/approximated_device_memory.cc b/third_party/blink/common/device_memory/approximated_device_memory.cc
+--- a/third_party/blink/common/device_memory/approximated_device_memory.cc
++++ b/third_party/blink/common/device_memory/approximated_device_memory.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/public/common/device_memory/approximated_device_memory.h"
+ 
++#include <atomic>
++
+ #include "base/byte_size.h"
+ #include "base/check_op.h"
+ #include "base/feature_list.h"
+@@ -16,6 +18,11 @@
+ float ApproximatedDeviceMemory::approximated_device_memory_gb_ = 0.0;
+ int64_t ApproximatedDeviceMemory::physical_memory_mb_ = 0;
+ 
++namespace {
++std::atomic<uint32_t> g_hardware_concurrency_override{0};
++std::atomic<float> g_device_memory_override_gb{0.0f};
++}  // namespace
++
+ // static
+ void ApproximatedDeviceMemory::Initialize() {
+   if (approximated_device_memory_gb_ > 0.0)
+@@ -27,15 +34,24 @@
+ 
+ // static
+ float ApproximatedDeviceMemory::GetApproximatedDeviceMemory() {
++  const float override_gb =
++      g_device_memory_override_gb.load(std::memory_order_relaxed);
++  if (override_gb > 0.0f) {
++    return override_gb;
++  }
+   return approximated_device_memory_gb_;
+ }
+ 
+ // static
+-void ApproximatedDeviceMemory::CalculateAndSetApproximatedDeviceMemory() {
++float ApproximatedDeviceMemory::ApproximateMemoryMB(
++    int64_t physical_memory_mb) {
+   // The calculations in this method are described in the specification:
+   // https://w3c.github.io/device-memory/.
+-  DCHECK_GT(physical_memory_mb_, 0);
+-  int64_t lower_bound = physical_memory_mb_;
++  DCHECK_GT(physical_memory_mb, 0);
++  if (physical_memory_mb <= 0) {
++    return 2.0f;
++  }
++  int64_t lower_bound = physical_memory_mb;
+   int power = 0;
+ 
+   // Extract the most-significant-bit and its location.
+@@ -51,10 +67,11 @@
+   upper_bound = upper_bound << power;
+ 
+   // Find the closest bound, and convert it to GB.
+-  if (physical_memory_mb_ - lower_bound <= upper_bound - physical_memory_mb_)
+-    approximated_device_memory_gb_ = static_cast<float>(lower_bound) / 1024.0;
++  float gb = 0.0f;
++  if (physical_memory_mb - lower_bound <= upper_bound - physical_memory_mb)
++    gb = static_cast<float>(lower_bound) / 1024.0f;
+   else
+-    approximated_device_memory_gb_ = static_cast<float>(upper_bound) / 1024.0;
++    gb = static_cast<float>(upper_bound) / 1024.0f;
+ 
+   // Limit the values to reduce fingerprintability.
+   // See: https://crbug.com/454354290 for updated limits.
+@@ -62,20 +79,42 @@
+   float kMaxMemory = 32.0f;
+ 
+ #if BUILDFLAG(IS_ANDROID)
+-    // Allow smaller lower limits on Android where lower RAM is still common.
+-    // Note: As of Jan-2026 some Google Search tests in our test suite
+-    // (GoogleAmpSXGStory2019 and BackgroundGoogleStory2019) serve different
+-    // content to 1GB and lower. So when increasing this lower limit you will
+-    // likely see memory regressions.
+-    kMinMemory = 1.0f;
+-    kMaxMemory = 8.0f;
++  // Allow smaller lower limits on Android where lower RAM is still common.
++  // Note: As of Jan-2026 some Google Search tests in our test suite
++  // (GoogleAmpSXGStory2019 and BackgroundGoogleStory2019) serve different
++  // content to 1GB and lower. So when increasing this lower limit you will
++  // likely see memory regressions.
++  kMinMemory = 1.0f;
++  kMaxMemory = 8.0f;
+ #endif
+ 
+-  if (approximated_device_memory_gb_ < kMinMemory) {
+-    approximated_device_memory_gb_ = kMinMemory;
+-  } else if (approximated_device_memory_gb_ > kMaxMemory) {
+-    approximated_device_memory_gb_ = kMaxMemory;
++  if (gb < kMinMemory) {
++    gb = kMinMemory;
++  } else if (gb > kMaxMemory) {
++    gb = kMaxMemory;
+   }
++  return gb;
++}
++
++// static
++void ApproximatedDeviceMemory::CalculateAndSetApproximatedDeviceMemory() {
++  approximated_device_memory_gb_ = ApproximateMemoryMB(physical_memory_mb_);
++}
++
++// static
++void ApproximatedDeviceMemory::SetHardwareProfileOverrideForProcess(
++    uint32_t hardware_concurrency,
++    int64_t device_memory_mb) {
++  g_hardware_concurrency_override.store(hardware_concurrency,
++                                        std::memory_order_relaxed);
++  const float override_gb =
++      device_memory_mb > 0 ? ApproximateMemoryMB(device_memory_mb) : 0.0f;
++  g_device_memory_override_gb.store(override_gb, std::memory_order_relaxed);
++}
++
++// static
++uint32_t ApproximatedDeviceMemory::GetHardwareConcurrencyOverride() {
++  return g_hardware_concurrency_override.load(std::memory_order_relaxed);
+ }
+ 
+ // static
+diff --git a/third_party/blink/common/global_privacy_control/global_privacy_control_util.cc b/third_party/blink/common/global_privacy_control/global_privacy_control_util.cc
+--- a/third_party/blink/common/global_privacy_control/global_privacy_control_util.cc
++++ b/third_party/blink/common/global_privacy_control/global_privacy_control_util.cc
+@@ -22,9 +22,12 @@
+ }  // namespace
+ 
+ bool IsGlobalPrivacyControlFeatureEnabled() {
+-  // `kGlobalPrivacyControlForce` is kept for testing.
+-  return base::FeatureList::IsEnabled(features::kGlobalPrivacyControlForce) ||
+-         base::FeatureList::IsEnabled(features::kGlobalPrivacyControlApi);
++  // Gador: always enable the standard Global Privacy Control WebIDL API so
++  // navigator.globalPrivacyControl is a genuine native getter across Window
++  // and Worker realms. Actual signaling (returning true and sending Sec-GPC: 1)
++  // remains strictly gated by RendererPreferences (privacy-shield gpcHeader or
++  // DevTools override).
++  return true;
+ }
+ 
+ bool IsGlobalPrivacyControlFeatureAndSettingEnabled(
+diff --git a/third_party/blink/public/common/device_memory/approximated_device_memory.h b/third_party/blink/public/common/device_memory/approximated_device_memory.h
+--- a/third_party/blink/public/common/device_memory/approximated_device_memory.h
++++ b/third_party/blink/public/common/device_memory/approximated_device_memory.h
+@@ -25,6 +25,16 @@
+   // Override the value of the physical memory for testing.
+   static void BLINK_COMMON_EXPORT SetPhysicalMemoryMBForTesting(int64_t);
+ 
++  // Pure W3C Device Memory rounding helper (shared by Browser & Renderer).
++  static float BLINK_COMMON_EXPORT ApproximateMemoryMB(int64_t physical_memory_mb);
++
++  // Process-local atomic hardware profile overrides delivered over Mojo IPC
++  // from the Browser process (0 = use real host value).
++  static void BLINK_COMMON_EXPORT
++  SetHardwareProfileOverrideForProcess(uint32_t hardware_concurrency,
++                                       int64_t device_memory_mb);
++  static uint32_t BLINK_COMMON_EXPORT GetHardwareConcurrencyOverride();
++
+  private:
+   static void CalculateAndSetApproximatedDeviceMemory();
+ 
+diff --git a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+--- a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
++++ b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+@@ -5,10 +5,16 @@
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
+ 
+ #include "base/system/sys_info.h"
++#include "third_party/blink/public/common/device_memory/approximated_device_memory.h"
+ 
+ namespace blink {
+ 
+ unsigned NavigatorConcurrentHardware::hardwareConcurrency() const {
++  if (const uint32_t override_cores =
++          ApproximatedDeviceMemory::GetHardwareConcurrencyOverride();
++      override_cores > 0) {
++    return override_cores;
++  }
+   return static_cast<unsigned>(base::SysInfo::NumberOfProcessors());
+ }
+ 
+diff --git a/third_party/blink/renderer/modules/global_privacy_control/navigator_global_privacy_control.idl b/third_party/blink/renderer/modules/global_privacy_control/navigator_global_privacy_control.idl
+--- a/third_party/blink/renderer/modules/global_privacy_control/navigator_global_privacy_control.idl
++++ b/third_party/blink/renderer/modules/global_privacy_control/navigator_global_privacy_control.idl
+@@ -3,8 +3,7 @@
+ // found in the LICENSE file.
+ 
+ [
+-    ImplementedAs=NavigatorGlobalPrivacyControl,
+-    RuntimeEnabled=GlobalPrivacyControl
++    ImplementedAs=NavigatorGlobalPrivacyControl
+ ] interface mixin NavigatorGlobalPrivacyControl {
+     [Measure] readonly attribute boolean globalPrivacyControl;
+ };
