@@ -1,0 +1,29 @@
+--- a/media/gpu/vaapi/vaapi_video_decoder.cc
++++ b/media/gpu/vaapi/vaapi_video_decoder.cc
+@@ -131,7 +131,11 @@
+     : VideoDecoderMixin(std::move(media_log),
+                         std::move(decoder_task_runner),
+                         std::move(client)),
+-      buffer_id_to_timestamp_(kTimestampCacheSize),
++      // Use NO_AUTO_EVICT so MemoryCoordinator pressure cannot shrink the
++      // reordering timestamp cache below active in-flight frames (e.g. down to
++      // 1 entry), which would cause SurfaceReady() CHECK failure.
++      buffer_id_to_timestamp_(
++          base::LRUCache<int32_t, base::TimeDelta>::NO_AUTO_EVICT),
+       weak_this_factory_(this) {
+   VLOGF(2);
+   DCHECK(decoder_task_runner_->RunsTasksInCurrentSequence());
+@@ -345,7 +349,11 @@
+     return;
+   }
+ 
+-  if (!buffer->end_of_stream())
++  if (!buffer->end_of_stream()) {
++    if (buffer_id_to_timestamp_.size() >= kTimestampCacheSize) {
++      buffer_id_to_timestamp_.ShrinkToSize(kTimestampCacheSize - 1);
++    }
+     buffer_id_to_timestamp_.Put(next_buffer_id_, buffer->timestamp());
++  }
+ 
+   decode_task_queue_.emplace(std::move(buffer), next_buffer_id_,
+                              std::move(decode_cb));
