@@ -54,6 +54,7 @@ function createBackgroundHarness({ file, fetchImpl, storage = {} }) {
   const alarmsCreated = [];
   const storageSets = [];
   const dnrUpdates = [];
+  let onMessage;
   let nextTimerId = 1;
   let now = 0;
 
@@ -61,7 +62,7 @@ function createBackgroundHarness({ file, fetchImpl, storage = {} }) {
     runtime: {
       onStartup: { addListener: () => {} },
       onInstalled: { addListener: (fn) => installedListeners.push(fn) },
-      onMessage: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { onMessage = fn; } },
       sendMessage: async () => ({}),
     },
     action: {
@@ -180,6 +181,7 @@ function createBackgroundHarness({ file, fetchImpl, storage = {} }) {
     dnrUpdates,
     liveIntervals,
     fireAlarm,
+    send: (type) => new Promise((resolve) => onMessage({ type }, {}, resolve)),
     fireInstalled,
     advance,
     storage,
@@ -434,6 +436,168 @@ for (const bg of BACKGROUNDS) {
 }
 
 // ---------------------------------------------------------------------------
+// AI 控制按钮：真实后台脚本与状态桥之间的消息。
+// ---------------------------------------------------------------------------
+function aiSnapshot(...states) {
+  const spaces = states.map((controlState, i) => ({ spaceId: "sp_" + i, controlState }));
+  return { connected: true, spaces, pages: spaces.map(({ spaceId }) => ({ spaceId })) };
+}
+
+test("停止 AI 等待唤醒时的首轮状态，写入后重新读取，不丢失点击", async () => {
+  const first = Promise.withResolvers();
+  const writes = [];
+  let reads = 0;
+  const h = createBackgroundHarness({
+    file: CLIENT_BG_PATH,
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/api/state")) {
+        if (++reads === 1) return first.promise;
+        return Response.json(aiSnapshot("USER_ACTIVE", "USER_ACTIVE"));
+      }
+      writes.push(JSON.parse(init.body));
+      return Response.json({ ok: true });
+    },
+  });
+  const stop = h.send("STOP_AI");
+  await flush();
+  first.resolve(Response.json(aiSnapshot("AGENT_RUNNING", "USER_ACTIVE")));
+  const reply = await stop;
+  assert.deepEqual(writes, [
+    { method: "takeover.request", params: { spaceId: "sp_0", reason: "user_stopped_ai" } },
+  ]);
+  assert.equal(reply.ok, true);
+  assert.equal(reply.status.state, "USER_ACTIVE");
+  assert.equal(reads, 2);
+});
+
+test("停止期间已有旧轮询在途时，必须用写入后的状态确认结果", async () => {
+  const write = Promise.withResolvers();
+  const oldPoll = Promise.withResolvers();
+  let writing = false;
+  let stopped = false;
+  const h = createBackgroundHarness({
+    file: CLIENT_BG_PATH,
+    fetchImpl: async (url) => {
+      if (url.endsWith("/api/rpc")) {
+        writing = true;
+        await write.promise;
+        stopped = true;
+        return Response.json({ ok: true });
+      }
+      if (writing && !stopped) return oldPoll.promise;
+      return Response.json(aiSnapshot(stopped ? "USER_ACTIVE" : "AGENT_RUNNING"));
+    },
+  });
+  await flush();
+  const reply = h.send("STOP_AI");
+  await flush();
+  h.fireAlarm("gador-poll");
+  await flush();
+  write.resolve();
+  await flush();
+  oldPoll.resolve(Response.json(aiSnapshot("AGENT_RUNNING")));
+  assert.equal((await reply).status.state, "USER_ACTIVE");
+});
+
+test("停止 AI 遇到超时、拒绝、业务失败或状态未改变时不报成功，继续尝试其他空间", async () => {
+  for (const failure of ["timeout", "http", "rpc", "unchanged"]) {
+    const writes = [];
+    const h = createBackgroundHarness({
+      file: CLIENT_BG_PATH,
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/api/state")) {
+          if (!writes.length) return Response.json(aiSnapshot("AGENT_RUNNING", "USER_OBSERVING"));
+          return Response.json(aiSnapshot(failure === "unchanged" ? "AGENT_RUNNING" : "USER_ACTIVE", "USER_ACTIVE"));
+        }
+        writes.push(JSON.parse(init.body).params.spaceId);
+        if (writes.length === 1) {
+          if (failure === "timeout") throw new Error("timeout");
+          if (failure === "http") return Response.json({ error: "denied" }, { status: 403 });
+          if (failure === "rpc") return Response.json({ ok: false });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+    await flush();
+    const result = await h.send("STOP_AI");
+    assert.equal(result.ok, false, failure);
+    assert.deepEqual(writes, ["sp_0", "sp_1"]);
+    assert.equal(result.status.stoppedCount, failure === "unchanged" ? 1 : 2);
+  }
+});
+
+test("恢复 AI 被扩展权限拒绝时只打开受信任的 AI 设置，等待用户确认", async () => {
+  const opened = [];
+  const h = createBackgroundHarness({
+    file: CLIENT_BG_PATH,
+    fetchImpl: async (url) => url.endsWith("/api/state")
+      ? Response.json(aiSnapshot("USER_ACTIVE", "USER_ACTIVE"))
+      : Response.json({ ok: false, code: "ERR_FORBIDDEN_EXTENSION_ORIGIN" }, { status: 403 }),
+  });
+  h.chrome.tabs.create = async ({ url }) => opened.push(url);
+  await flush();
+  const result = await h.send("RESUME_AI");
+  assert.equal(result.ok, false);
+  assert.equal(result.status.state, "USER_ACTIVE");
+  assert.deepEqual(opened, ["chrome://settings#gador-ai"]);
+});
+
+test("停止请求超时但回读已停止时，不引导用户误点恢复", () => {
+  const h = createContentHarness();
+  h.lastCallback()({ ok: true, status: { state: "AGENT_RUNNING", pageCount: 1, runningCount: 1 } });
+  const shadow = h.shadowRoots[0];
+  const stop = shadow.getElementById("btn-stop");
+  stop.onclick({ isTrusted: true });
+  h.lastCallback()({ ok: false, status: { state: "USER_ACTIVE", pageCount: 1, runningCount: 0 } });
+  assert.equal(stop.className, "btn btn-resume");
+  assert.match(shadow.getElementById("label").textContent, /已停止/);
+});
+
+test("控制桥离线时保留停止失败提示，恢复连接后可重试", async () => {
+  const bg = createBackgroundHarness({
+    file: CLIENT_BG_PATH,
+    fetchImpl: async () => { throw new Error("offline"); },
+  });
+  const h = createContentHarness();
+  h.lastCallback()({ ok: true, status: { state: "AGENT_RUNNING", pageCount: 1, runningCount: 1 } });
+  const shadow = h.shadowRoots[0];
+  const stop = shadow.getElementById("btn-stop");
+  stop.onclick({ isTrusted: true });
+  const reply = await bg.send("STOP_AI");
+  assert.equal(reply.ok, false);
+  h.deliver({ type: "GADOR_AI_STATUS", status: reply.status });
+  h.lastCallback()(reply);
+  h.deliver({ type: "GADOR_AI_STATUS", status: reply.status }); // 广播也可能晚于回调到达
+  assert.ok(shadow.getElementById("root").classList.contains("visible"));
+  assert.match(shadow.getElementById("label").textContent, /连接|重试|未确认/);
+  stop.onclick({ isTrusted: true });
+  assert.equal(h.sentMessages.at(-1).type, "STOP_AI");
+  h.lastCallback()({ ok: true, status: { state: "USER_ACTIVE", pageCount: 1 } });
+  assert.equal(stop.className, "btn btn-resume");
+});
+
+test("底部按钮只处理用户点击，处理中不重复提交，失败后可见提示并能重试", () => {
+  const h = createContentHarness();
+  const status = { state: "AGENT_RUNNING", pageCount: 1, runningCount: 1 };
+  h.lastCallback()({ ok: true, status });
+  const shadow = h.shadowRoots[0];
+  const stop = shadow.getElementById("btn-stop");
+  const label = shadow.getElementById("label");
+  stop.onclick({ isTrusted: false });
+  assert.equal(h.sentMessages.length, 1);
+  stop.onclick({ isTrusted: true });
+  stop.onclick({ isTrusted: true });
+  assert.equal(stop.disabled, true);
+  assert.deepEqual(h.sentMessages.map((m) => m.type), ["GET_AI_STATUS", "STOP_AI"]);
+  h.lastCallback()({ ok: false, status });
+  assert.match(label.textContent, /失败|重试|未确认/);
+  assert.equal(stop.disabled, false);
+  stop.onclick({ isTrusted: true });
+  h.lastCallback()({ ok: true, status: { state: "USER_ACTIVE", pageCount: 1 } });
+  assert.equal(stop.className, "btn btn-resume");
+  assert.match(label.textContent, /已停止/);
+});
+
 // c：storage 去重
 // ---------------------------------------------------------------------------
 test("[c] privacy-shield: 配置未变时重复 applyPrivacyShieldRules 不再写 storage.local，变化时写一次", async () => {
@@ -735,7 +899,7 @@ test("[d] content.js: 加载时若 AI 已活跃（GET_AI_STATUS 回调）应立�
   // USER_ACTIVE 时停止按钮切到“恢复 AI”。
   const btnStop = host.shadowRoot.getElementById("btn-stop");
   assert.equal(btnStop.className, "btn btn-resume");
-  btnStop.onclick();
+  btnStop.onclick({ isTrusted: true });
   assert.equal(h.sentMessages[h.sentMessages.length - 1].type, "RESUME_AI", "USER_ACTIVE 应发 RESUME_AI");
 });
 
