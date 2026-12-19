@@ -43,6 +43,7 @@ class AgentCdpBridge : public content::DevToolsAgentHostClient {
   void AgentHostClosed(content::DevToolsAgentHost* agent_host) override;
   bool MayAttachToRenderFrameHost(
       content::RenderFrameHost* render_frame_host) override;
+  PeerMetadata GetPeerMetadata() override;
   bool IsTrusted() override;
   bool MayReadLocalFiles() override;
   bool MayWriteLocalFiles() override;

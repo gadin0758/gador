@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { context, publicSource, reject } from "./observe.mjs";
+import { hasSensitiveForm } from "./public-form.mjs";
 
 const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -45,13 +46,8 @@ export function verifiedSources(dir) {
 }
 
 // Project only visible blocks. Never transfer page HTML, attributes or form state.
-function articleBlocks() {
-  if (
-    document.querySelector(
-      'form:not([role="search"]),input[autocomplete="one-time-code"],input[autocomplete^="cc-"]',
-    )
-  )
-    return { sensitive: true };
+function articleBlocks(hasSensitiveForm) {
+  if (hasSensitiveForm()) return { sensitive: true };
   const blocks = [];
   const scope =
     document.querySelector("article,main,[role=main]") || document.body;
@@ -129,7 +125,7 @@ export async function readArticle(client, { pageId, maxChars = 8000 }) {
     clipped = false;
   if (ctx.policy === "full") {
     const res = await client.sendCdp(pageId, "Runtime.evaluate", {
-      expression: "(" + articleBlocks.toString() + ")()",
+      expression: "(" + articleBlocks.toString() + ")(" + hasSensitiveForm.toString() + ")",
       returnByValue: true,
       timeout: 1500,
     });

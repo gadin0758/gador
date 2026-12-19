@@ -244,6 +244,9 @@ export class AgentKernelClient extends EventEmitter {
     const sock = this.#socket;
     this.#socket = null;
     this.#decoder = new FrameDecoder();
+    // The socket close handler ignores superseded sockets. Invalidate leases
+    // and per-connection reviews now, even on a deliberate disconnect.
+    this.emit("close");
     await new Promise((resolve) => {
       // Drain replies already being written by the peer before disconnecting.
       const deadline = setTimeout(() => sock.destroy(), 1000);

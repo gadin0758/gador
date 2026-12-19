@@ -126,6 +126,7 @@
         transition: filter 0.15s ease, transform 0.15s ease;
       }
       .btn:hover { filter: brightness(1.12); transform: translateY(-0.5px); }
+      .btn:disabled { cursor: wait; opacity: 0.7; }
       .btn-stop {
         background: rgba(255, 93, 115, 0.24);
         color: #ff8a9b;
@@ -175,7 +176,7 @@
       <div class="rim" aria-hidden="true"></div>
       <div class="pill" id="pill">
         <span class="beacon" id="beacon" title="点击展开 / 收起 AI 光效胶囊"><i></i></span>
-        <span class="label" id="label">AI 运行中</span>
+        <span class="label" id="label" role="status">AI 运行中</span>
         <button class="btn btn-stop" id="btn-stop" type="button"><span class="sq"></span>停止 AI</button>
         <button class="btn btn-ghost btn-view" id="btn-view" type="button">AI 空间</button>
         <button class="btn btn-ghost btn-min" id="btn-min" type="button" title="收起为光点">−</button>
@@ -188,6 +189,7 @@
   let label = null;
   let btnStop = null;
   let currentState = "IDLE";
+  let retryOffline = false;
 
   // Keep sign-in and OAuth handoffs free of page controls, including SPA
   // transitions. Match path segments only, never query values or fragments.
@@ -233,13 +235,32 @@
       return false;
     }
 
-    nextBtnStop.onclick = () => {
-      const type = currentState === "USER_ACTIVE" ? "RESUME_AI" : "STOP_AI";
-      chrome.runtime.sendMessage({ type }, (resp) => {
-        if (resp?.status) applyStatus(resp.status);
-      });
+    nextBtnStop.onclick = (event) => {
+      if (!event.isTrusted || nextBtnStop.disabled) return;
+      const resume = currentState === "USER_ACTIVE";
+      const type = resume ? "RESUME_AI" : "STOP_AI";
+      nextBtnStop.disabled = true;
+      nextLabel.textContent = resume ? "正在恢复 AI…" : "正在停止 AI…";
+      function finish(resp) {
+        if (btnStop !== nextBtnStop) return; // 登录跳转已卸载旧控件
+        nextBtnStop.disabled = false;
+        retryOffline = resp?.status?.state === "OFFLINE";
+        if (resp?.status && resp.status.state !== "OFFLINE") applyStatus(resp.status);
+        // 请求可能超时而内核已经生效，按钮已变成反向操作时不要提示重试。
+        if (resp?.ok || (resume ? currentState === "AGENT_RUNNING" : currentState === "USER_ACTIVE")) return;
+        nextPill.classList.remove("minimized");
+        nextLabel.textContent = resp?.needsConfirmation ? "请在 AI 空间确认恢复"
+          : !resp ? "连接中断，请刷新网页"
+          : resume ? "未确认恢复，请重试" : "未确认停止，请重试";
+      }
+      try {
+        chrome.runtime.sendMessage({ type }, (resp) => finish(chrome.runtime.lastError ? null : resp));
+      } catch {
+        finish(null);
+      }
     };
-    btnView.onclick = () => {
+    btnView.onclick = (event) => {
+      if (!event.isTrusted) return;
       chrome.runtime.sendMessage({ type: "OPEN_CONSOLE", hash: "ai" });
     };
     btnMin.onclick = () => nextPill.classList.add("minimized");
@@ -256,6 +277,9 @@
 
   function applyStatus(st) {
     if (loginRoute) return;
+    // 断线广播与按钮回调的顺序不固定。重新连上后再清除重试提示。
+    if (st?.state === "OFFLINE" && (btnStop?.disabled || retryOffline)) return;
+    retryOffline = false;
     if (!isActiveStatus(st)) {
       currentState = "IDLE";
       if (!root) return; // 尚未挂载：空闲状态不创建任何节点
@@ -298,6 +322,7 @@
     if (loginRoute) {
       host?.remove();
       host = root = label = btnStop = null;
+      retryOffline = false;
       currentState = "IDLE";
     } else {
       requestStatus();

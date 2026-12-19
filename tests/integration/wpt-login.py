@@ -101,6 +101,18 @@ opener.postMessage("{result}",location.origin); window.close()}}</script>"""
             <style>button{position:absolute;left:120px;top:100px;width:160px;height:60px}</style>
             <button onclick="document.title='Back'">Back</button>
             <button onclick="document.title='Front'">Front</button>"""
+    elif u.path == "/research":
+        body = """<title>Research</title><meta name="author" content="夏月">
+        <meta property="article:published_time" content="2025-11-23">
+        <script>fetch('/missing?session=NEVER-SEND');setInterval(()=>{throw Error("NEVER-SEND")},90)</script>
+        <article><h1>经营数据报告</h1>
+        <img alt="示例" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAIAAADZF8uwAAAAE0lEQVR4nGMwCSsniBhGFQ1GRQBAP5CRKpF0pgAAAABJRU5ErkJggg==">
+        <table><tr><th>项目</th><th>金额（万元）</th></tr>
+        <tr><td>营业收入</td><td>123.45</td></tr></table>""" + (
+            "<p>虚构的经营数据用于学习核对财务报表的单位和时间范围，阅读时应同时检查原文与表格。</p>" * 15
+        ) + """</article><aside>DEMO-READER-42</aside>
+        <form action="/search"><input type="search" name="q"><button>搜索</button></form>
+        <input value="NEVER-SEND"><p hidden>NEVER-SEND</p>"""
     elif u.path == "/story":
         body = """<title>Report</title><nav>EXCLUDE-MENU</nav>
         <button id="more" onclick="this.textContent='Opened'">More</button>

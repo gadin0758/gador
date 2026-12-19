@@ -106,6 +106,11 @@ bool AgentCdpBridge::MayAttachToRenderFrameHost(
   return manager_ && manager_->IsAgentOwnedWebContents(wc);
 }
 
+content::DevToolsAgentHostClient::PeerMetadata
+AgentCdpBridge::GetPeerMetadata() {
+  return {.transport_type = PeerMetadata::TransportType::kInProcessAutomation};
+}
+
 bool AgentCdpBridge::IsTrusted() {
   return true;
 }

@@ -63,7 +63,7 @@ export function publicSource(raw) {
   return url.origin + url.pathname;
 }
 
-export async function context(client, pageId) {
+export async function context(client, pageId, reference) {
   if (typeof pageId !== "string" || !pageId) reject("pageId required");
   const { pages } = await client.call("page.list", {});
   const page = pages.find((p) => p.pageId === pageId);
@@ -79,8 +79,10 @@ export async function context(client, pageId) {
   const { frameTree } = await client.sendCdp(pageId, "Page.getFrameTree", {});
   const frame = frameTree?.frame;
   if (!frame?.id || !frame.loaderId) reject();
-  const source = publicSource(frame.url + (frame.urlFragment || ""));
+  const address = frame.url + (frame.urlFragment || "");
+  const source = publicSource(address);
   return {
+    ...(reference ? reference(new URL(address), source) : {}),
     source,
     frameId: frame.id,
     policy,

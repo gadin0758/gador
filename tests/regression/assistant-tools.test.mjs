@@ -294,3 +294,26 @@ test("login route exclusions apply to both tools, including fragment callbacks",
     await assert.rejects(() => invoke(c, "browser_read_article"), /Sensitive/);
   }
 });
+
+test("the basic reader allows a simple search and still rejects login forms", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const c = fixture(), base = c.sendCdp;
+  let login = false;
+  c.sendCdp = async (page, method, params) => {
+    if (method !== "Runtime.evaluate") return base(page, method, params);
+    const input = {
+      type: login ? "password" : "search", localName: "input",
+      getAttribute: key => key === "name" ? "q" : null, hasAttribute: () => false,
+    };
+    const form = { elements: [input], getAttribute: key => key === "action" ? "/search" : null };
+    const document = {
+      baseURI: c.url, body: { querySelectorAll: () => [] },
+      querySelector: selector => selector.includes("form:not") ? form : null,
+      querySelectorAll: selector => selector === "form" ? [form] : [input],
+    };
+    return { result: { value: runInNewContext(params.expression, { document, URL, location: new URL(c.url) }) } };
+  };
+  assert.ok((await invoke(c, "browser_read_article")).text.includes("季度报告"));
+  login = true;
+  await assert.rejects(() => invoke(c, "browser_read_article"), /sensitive/i);
+});

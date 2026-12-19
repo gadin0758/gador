@@ -1,4 +1,5 @@
 const API_BASE = "http://127.0.0.1:43118";
+const AI_SETTINGS = "chrome://settings#gador-ai";
 const FAST_POLL_MS = 1800;
 // 必须小于 FAST_POLL_MS：桥"挂起"（端口被占但不响应）时，本次请求在下一个 tick 前必然已结束。
 const FETCH_TIMEOUT_MS = 1500;
@@ -6,8 +7,8 @@ const FETCH_TIMEOUT_MS = 1500;
 // 快速轮询只在桥可达时存在：桌面模式（有 43118 桥）保持原来的 1.8 秒同步，
 // 桥不可达时不留常驻定时器，Service Worker 可以正常休眠。
 let fastPollTimer = null;
-// 上一次 fetch 尚未结束时为 true：此时直接跳过新的轮询，避免挂起请求堆积。
-let pollInFlight = false;
+// 后台唤醒时，控制按钮和定时器共享首个请求，不能把初始的空列表当作结果。
+let pollInFlight = null;
 
 function startFastPoll() {
   if (fastPollTimer !== null) return;
@@ -90,11 +91,12 @@ async function broadcastToTabs(st) {
   }
 }
 
-async function pollStatus() {
-  // 重入保护：上一次请求未结束时直接跳过（桥挂起时不会堆积请求）。
-  if (pollInFlight) return lastStatus;
-  pollInFlight = true;
+function pollStatus() {
+  pollInFlight ??= fetchStatus().finally(() => { pollInFlight = null; });
+  return pollInFlight;
+}
 
+async function fetchStatus() {
   let data;
   try {
     const res = await fetch(`${API_BASE}/api/state`, {
@@ -122,8 +124,6 @@ async function pollStatus() {
       await broadcastToTabs(offline);
     }
     return lastStatus;
-  } finally {
-    pollInFlight = false;
   }
 
   startFastPoll();
@@ -148,31 +148,32 @@ async function rpc(method, params) {
     body: JSON.stringify({ method, params }),
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
-  return res.json();
+  const body = await res.json();
+  if (!res.ok || body?.ok !== true) {
+    throw new Error(body?.code || `HTTP ${res.status}`);
+  }
 }
 
-async function stopAllAi() {
+async function setAiStopped(stop) {
   const st = await pollStatus();
-  for (const sp of st.spaces) {
-    if (sp.controlState !== "USER_ACTIVE") {
-      await rpc("takeover.request", { spaceId: sp.spaceId, reason: "user_stopped_ai" }).catch(() => {});
-    }
-  }
-  const updated = await pollStatus();
-  await broadcastToTabs(updated);
-  return updated;
-}
+  if (!st.connected) return { ok: false, status: st };
+  const targets = st.spaces.filter((sp) => (sp.controlState === "USER_ACTIVE") !== stop);
+  const results = await Promise.allSettled(targets.map(({ spaceId }) => stop
+    ? rpc("takeover.request", { spaceId, reason: "user_stopped_ai" })
+    : rpc("takeover.release", { spaceId })));
 
-async function resumeAllAi() {
-  const st = await pollStatus();
-  for (const sp of st.spaces) {
-    if (sp.controlState === "USER_ACTIVE") {
-      await rpc("takeover.release", { spaceId: sp.spaceId }).catch(() => {});
-    }
+  // 计时器可能在写入前取到了旧状态。等它完成后，用新的一轮读取确认结果。
+  if (pollInFlight) await pollInFlight;
+  const status = await pollStatus();
+  const failures = results.filter((result) => result.status === "rejected");
+  if (!stop && failures.some((failure) => failure.reason.message === "ERR_FORBIDDEN_EXTENSION_ORIGIN")) {
+    // 只能由用户在受信任的设置页交回控制权，不能把扩展请求冒充为宿主请求。
+    await chrome.tabs.create({ url: AI_SETTINGS });
+    return { ok: false, status, needsConfirmation: true };
   }
-  const updated = await pollStatus();
-  await broadcastToTabs(updated);
-  return updated;
+  const ok = status.connected && failures.length === 0 &&
+    (stop ? status.runningCount === 0 : status.stoppedCount === 0);
+  return { ok, status };
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -181,12 +182,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     pollStatus().then((status) => sendResponse({ ok: true, status }));
     return true;
   }
-  if (msg.type === "STOP_AI") {
-    stopAllAi().then((status) => sendResponse({ ok: true, status }));
-    return true;
-  }
-  if (msg.type === "RESUME_AI") {
-    resumeAllAi().then((status) => sendResponse({ ok: true, status }));
+  if (msg.type === "STOP_AI" || msg.type === "RESUME_AI") {
+    setAiStopped(msg.type === "STOP_AI").then(sendResponse, () => sendResponse({ ok: false }));
     return true;
   }
   if (msg.type === "OPEN_CONSOLE") {
@@ -194,7 +191,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     const fusedMap = {
       settings: "chrome://settings#gador-personalize",
       personalization: "chrome://settings#gador-personalize",
-      ai: "chrome://settings#gador-ai",
+      ai: AI_SETTINGS,
       vpn: "chrome://settings#gador-vpn",
     };
     const targetUrl = fusedMap[hash] || `${API_BASE}/${hash ? `#${hash}` : ""}`;
