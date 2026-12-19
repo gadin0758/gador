@@ -12,16 +12,24 @@ Gador 将日常桌面浏览与 AI 自动化控制面原生融合，提供**桌�
 
 ## 最新主线与版本亮点
 
+### 当前 main 的更新（尚未发布到发行包）
+
+- **关窗与退出**　有图形会话时，关闭最后一个浏览器窗口会保留后台任务。点击原生托盘或运行 `gador --desktop` 可唤回同一实例。在应用菜单或托盘选择「退出 Gador」会先处理关闭确认，再释放档案锁、控制套接字和随浏览器启动的设置服务。旧版 GTK 后台面板已移除。
+- **图形与视频**　当离屏绘制或共享图像绑定暂时失败时，在有效的图形上下文中尝试恢复。同步状态无法确认时保留原有保护。离屏页播放视频时提高合成频率，暂停或移除最后一段视频后恢复到 60 Hz。播放期间可能增加耗电。
+- **页面观察与快照**　支持增量观察、文章阅读和页面变化通知。首次读取会等待页面就绪，快照支持同源内嵌表单。详见[页面观察与集成验证](docs/gador-integration-lab.md)。
+- **本机设置服务**　请求体超过 1 MiB 时返回 HTTP 413，并停止缓存多余数据，避免提前中止输入流影响下一次请求。
+
+这些改动需要更新浏览器引擎、启动器和配套客户端。直接下载旧发行包不会获得上述改动。请参阅[常驻、图形和视频复测方法](docs/graphics-and-resident.md)。
+
 ### `v0.1.3` 更新亮点
 
 - **安全底座（出站审计/拦截 + `writePolicy` + 账号级三层围栏）**：在 Chromium 浏览器进程网络层（`patches/0012`）接入按页/按空间出站审计与拦截（`audit` / `enforce_exfil` / `enforce_strict`，弹窗自动继承）；提供 `space` 级 `writePolicy`（`read_only` / `confirm` / `full`）CDP + 网络层双保险；对退出登录、删号/删库、改密、提交订单等账号级高危操作实施 URL + 交互语义 + 网络三层拦截并强制切入 `USER_ACTIVE` 人工接管；策略修改仅限宿主机本地 UI/工具栏/`gador-ctl`，MCP 端严格只读。
 - **多账号具名身份与登录态体检**：新增 `identity`（独立持久化具名账号档案，同站工作号/个人号并存）与 `scoped`（按域单向只读 Cookie 投影，严格区分 host-only 与 domain cookie 且禁止写回污染主档案）；提供零 Cookie 明文泄露的 `space.authStatus`、`space.requestLogin`（含 2FA/OAuth 登录路径守卫的自动交回）与宿主专用的 `space.completeLogin`。
 - **高层 MCP 操控与守护热晋升**：新增 `browser_wait_for`（`visible`/`hidden`/`present`/`absent` 四态多元素等待、支持 `AbortSignal` 取消、超时返回结构化结果不抛错）；`browser_snapshot` / `browser_type` / `browser_click` 原生支持同源 `iframe` 表单与 `contenteditable`/`designMode` 富文本编辑器（`iframeSelector >>> innerSelector`）；支持 SSO 跨站登录接管与持久化全局允许域名，以及无窗口守护进程热晋升为可见桌面态（`gador --promote` / `gador-ctl promote`）。
-- **退出死锁与后台停机卡死彻底修复**：C++ UDS 工作线程改用 25ms 分片等待并检测 `shutting_down_`，消除浏览器退出时长达 20s 的 `PostMainMessageLoopRun` / `UdsPosixServer::Stop` 死锁；`gador-bg` 后台管理窗口退出时等待在途停止/重启流程收尾，不再中途截断 `stop_gador`；优雅停止优先只向主进程发 `SIGTERM` 并在超时后二次扫描清扫残留子进程；启动器自动接管并清理死锁、已替换旧二进制与僵死无响应的旧实例。
 
 ### `v0.1.2` 更新亮点
 
-- **按需视图弹窗与后台控制面板**：无窗守护模式按需热挂载真实 `AgentViewWindow`（纯无头环境如实报错返回 `ERR_VIEW_MOUNT_UNAVAILABLE`），新增内存态隐私偏好策略与 `gador-bg` 后台控制窗口。
+- **按需显示 AI 页面**。有图形会话时可按需挂载真实 `AgentViewWindow`。纯无头环境返回 `ERR_VIEW_MOUNT_UNAVAILABLE`。
 
 ### `v0.1.1` 更新亮点
 
@@ -36,7 +44,7 @@ Gador 将日常桌面浏览与 AI 自动化控制面原生融合，提供**桌�
 | 文档 | 内容说明 |
 | :--- | :--- |
 | [使用说明文档（User Guide）](docs/user-guide.md) | 发行包/源码安装、启动形态、Wayland IME、桌面设置项、模块驱动的自定义设置权限、AI 客户端接入与常见排障 |
-| [完整接口文档（API Reference）](docs/api-reference.md) | UDS 0600 二进制协议、44 个内核 RPC、12 类事件、22 个错误码、MCP Server、本机 HTTP API、CLI 与 SDK 全量参考 |
+| [完整接口文档（API Reference）](docs/api-reference.md) | UDS 0600 二进制协议、内核 RPC、事件与错误码、MCP Server、本机 HTTP API、CLI 与 SDK 全量参考 |
 | [模块设计与整合指南（Module Architecture）](docs/module-architecture.md) | 独立可插拔模块架构、清单规范、互斥槽位、轻量 `bubblewrap` 沙箱与按模块动态授权自定义设置机制 |
 | [自定义模块开发与签名指南（Module Developer Guide）](docs/module-developer-guide.md) | 明文模块制作脚手架（`gador-mod init`）、自定义设置权限声明（`settingsSchema`）、仅敏感资料 AES-256-GCM 加密密库、自定义 Ed25519 密钥签发与统一验证教程 |
 | [开发规范（Development Guide）](docs/development-guide.md) | 洁净室开发原则、Skill-First 同步规范、C++20/Node/TrustedTypes 编码红线、增量构建打包与高危回归门禁 |
@@ -59,7 +67,9 @@ tar -xJf gador-v0.1.3-linux-x86_64.tar.xz
 cd gador-v0.1.3-linux-x86_64 && ./install.sh
 ```
 
-**方式 B：从本仓库增量打包并本机安装**
+**方式 B　从主线源码构建并安装**
+
+更新本地源码后，先按[开发指南](docs/development-guide.md)应用 Chromium 补丁并编译匹配的引擎。以下安装命令使用现有构建产物，旧引擎需要先重新构建。
 
 ```bash
 # 增量打包并安装核心浏览器至 ~/.local/share/gador，创建 ~/.local/bin/gador* 命令
@@ -70,7 +80,7 @@ npm run install:local
 - `gador` — 默认以桌面无窗口守护模式（`--agent-daemon`）常驻后台
 - `gador --desktop` — 启动原生桌面浏览器（单层原生 UI + AI 光效 + Wayland IME + 4 引擎新标签页）
 - `gador --promote` — 将运行中的无窗口守护进程热晋升为可挂载真实窗口的桌面运行态
-- `gador-bg` — 打开轻量后台控制窗口管理守护进程与空间状态
+- `gador --status` — 查看浏览器进程与空间状态，输出 JSON，不会启动浏览器
 - `gador-ui` — 独立启动本机控制面桥接服务（`http://127.0.0.1:43118`）
 - `gador-mcp` — 标准 stdio MCP Server（自动接入 Claude Code / Codex / Cursor / Antigravity）
 - `gador-ctl` — 零依赖内核命令行控制工具

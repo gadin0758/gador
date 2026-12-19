@@ -104,8 +104,17 @@ export class AgentKernelClient extends EventEmitter {
     }
   }
 
+  #rejectPending(reason) {
+    for (const entry of this.#pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(reason);
+    }
+    this.#pending.clear();
+  }
+
   #wireSocket(sock) {
     sock.on("data", (chunk) => {
+      if (this.#socket !== sock) return;
       let messages;
       try {
         messages = this.#decoder.push(chunk);
@@ -143,11 +152,7 @@ export class AgentKernelClient extends EventEmitter {
       if (this.#socket !== sock) return;
       this.#socket = null;
       this.#decoder = new FrameDecoder();
-      for (const [id, entry] of this.#pending) {
-        clearTimeout(entry.timer);
-        entry.reject(reason);
-        this.#pending.delete(id);
-      }
+      this.#rejectPending(reason);
       this.emit("close");
     };
 
@@ -204,21 +209,20 @@ export class AgentKernelClient extends EventEmitter {
       await this.connect();
     }
 
+    const attempted = this.#socket;
     try {
       return await this.#sendOnce(method, params, timeoutMs);
     } catch (err) {
-      if (this.#closing || !isTransportDisconnectError(err)) {
+      // The peer may already have acted on the request. Only capability
+      // discovery is safe to repeat, even across a lease or kernel change.
+      if (this.#closing || method !== "agent.capabilities" || !isTransportDisconnectError(err)) {
         throw err;
       }
-      // Socket died mid-flight (e.g. gador restarted): tear down dead socket,
-      // reconnect once, and retry the RPC cleanly.
-      if (this.#socket) {
-        const dead = this.#socket;
+      if (attempted && this.#socket === attempted) {
+        attempted.destroy();
         this.#socket = null;
-        this.#decoder = new FrameDecoder();
-        try {
-          dead.destroy();
-        } catch {}
+        this.#rejectPending(err);
+        this.emit("close");
       }
       await this.connect();
       return this.#sendOnce(method, params, timeoutMs);
@@ -227,11 +231,13 @@ export class AgentKernelClient extends EventEmitter {
 
   async close() {
     this.#closing = true;
+    const reason = new ProtocolError("ERR_CLIENT_CLOSED", "Client is closed");
+    this.#rejectPending(reason);
     if (this.#connectingSocket) {
       const pending = this.#connectingSocket;
       this.#connectingSocket = null;
       try {
-        pending.destroy();
+        pending.destroy(reason);
       } catch {}
     }
     if (!this.#socket) return;
@@ -239,7 +245,12 @@ export class AgentKernelClient extends EventEmitter {
     this.#socket = null;
     this.#decoder = new FrameDecoder();
     await new Promise((resolve) => {
-      sock.once("close", resolve);
+      // Drain replies already being written by the peer before disconnecting.
+      const deadline = setTimeout(() => sock.destroy(), 1000);
+      sock.once("close", () => {
+        clearTimeout(deadline);
+        resolve();
+      });
       sock.end();
     });
   }

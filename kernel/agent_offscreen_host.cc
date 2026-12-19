@@ -10,10 +10,14 @@
 
 #if defined(USE_AURA)
 #include "base/memory/raw_ptr.h"
+#include "base/time/time.h"
+#include "content/public/browser/media_player_id.h"
+#include "content/public/browser/web_contents_observer.h"
 #include "ui/aura/client/window_parenting_client.h"
 #include "ui/aura/window.h"
 #include "ui/aura/window_tree_host.h"
 #include "ui/base/ime/input_method_minimal.h"
+#include "ui/compositor/compositor.h"
 #include "ui/events/keycodes/dom/dom_code.h"
 #endif
 
@@ -50,7 +54,8 @@ class OffscreenWindowParentingClient final
 
 }  // namespace
 
-class AgentOffscreenHost::Impl final : public aura::WindowTreeHost {
+class AgentOffscreenHost::Impl final : public aura::WindowTreeHost,
+                                       public content::WebContentsObserver {
  public:
   explicit Impl(const gfx::Size& initial_viewport) {
     input_method_ = std::make_unique<ui::InputMethodMinimal>(this);
@@ -69,6 +74,7 @@ class AgentOffscreenHost::Impl final : public aura::WindowTreeHost {
   Impl& operator=(const Impl&) = delete;
 
   ~Impl() override {
+    Observe(nullptr);
     window_parenting_client_.reset();
     DestroyCompositor();
     DestroyDispatcher();
@@ -79,6 +85,11 @@ class AgentOffscreenHost::Impl final : public aura::WindowTreeHost {
   void Adopt(content::WebContents* web_contents, const gfx::Size& viewport) {
     if (!web_contents) {
       return;
+    }
+    if (web_contents != this->web_contents()) {
+      playing_.clear();
+      Observe(web_contents);
+      UpdateVideoInterval();
     }
     const gfx::Rect bounds(NormalizeSize(viewport));
     if (aura::Window* native_view = web_contents->GetNativeView()) {
@@ -140,6 +151,51 @@ class AgentOffscreenHost::Impl final : public aura::WindowTreeHost {
   void OnCursorVisibilityChangedNative(bool show) override {}
 
  private:
+  // A synthetic 60 Hz tick can sample the same 60 fps frame twice and
+  // skip the next one. Use a bounded, non-integral multiple of 60 Hz so
+  // cadence throttling does not halve it. Native views use their own clock.
+  void UpdateVideoInterval() {
+    bool video = false;
+    for (const auto& player : playing_) {
+      video |= player.second;
+    }
+    if (video != video_interval_) {
+      video_interval_ = video;
+      compositor()->SetDisplayVSyncParameters(base::TimeTicks(),
+                                               base::Hertz(video ? 144 : 60));
+    }
+  }
+
+  void MediaStartedPlaying(const MediaPlayerInfo& info,
+                           const content::MediaPlayerId& id) override {
+    playing_.insert_or_assign(id, info.has_video);
+    UpdateVideoInterval();
+  }
+
+  void MediaMetadataChanged(const MediaPlayerInfo& info,
+                            const content::MediaPlayerId& id) override {
+    auto it = playing_.find(id);
+    if (it != playing_.end()) {
+      it->second = info.has_video;
+      UpdateVideoInterval();
+    }
+  }
+
+  void MediaStoppedPlaying(const MediaPlayerInfo&,
+                           const content::MediaPlayerId& id,
+                           MediaStoppedReason) override {
+    playing_.erase(id);
+    UpdateVideoInterval();
+  }
+
+  void WebContentsDestroyed() override {
+    playing_.clear();
+    UpdateVideoInterval();
+  }
+
+  base::flat_map<content::MediaPlayerId, bool> playing_;
+  bool video_interval_ = false;
+
   static gfx::Size NormalizeSize(const gfx::Size& size) {
     return (size.width() > 0 && size.height() > 0) ? size : gfx::Size(1280, 800);
   }

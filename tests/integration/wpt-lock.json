@@ -1,0 +1,11 @@
+{
+  "commit": "985fa51c79f7b1faa7f6140e8b6f7d9fbbc73a0d",
+  "files": {
+    "LICENSE.md": "5fac07febb0e2a97fb0d7b0def149ec08b642e1ba4b9c345283ab1cbd2af6570",
+    "resources/testharness.js": "7a108d7cfa98ac413ddb38f82fd509fb2037dfcc25ccf466567520cbb6bdf1fa",
+    "resources/testharnessreport.js": "3777176fc736b0a78cf7617b9613b220f635daae7536ec7ebb99c61dbb525aae",
+    "html/browsers/the-window-object/close-method.window.js": "10e82789d8881960b9c9ad9cff331fdc6cdb9de29d6bc3f58a95c6c5d93b6200",
+    "webmessaging/MessageEvent-trusted.window.js": "a865e7c6589605586aa58414c2e8536a97c781057b0bfc93f639c36710e4570f",
+    "webmessaging/global-postMessage.html": "125f8f3c45c95ac57569c46e4d5974c2789dc1c5a637c0bbfd90400b3ca39ba6"
+  }
+}

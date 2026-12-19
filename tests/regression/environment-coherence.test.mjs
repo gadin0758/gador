@@ -653,6 +653,8 @@ test("P2 Real-Engine Offline Environment Coherence Gate (real hardware & Mojo IP
   });
 
   let sawUdpAssociateCmd = false;
+  let rejectAssociation = false;
+  let rejectedAssociations = 0;
   const activeSocksClients = new Set();
   const mockSocks5 = net.createServer((sock) => {
     activeSocksClients.add(sock);
@@ -673,6 +675,16 @@ test("P2 Real-Engine Offline Environment Coherence Gate (real hardware & Mojo IP
         const cmd = buf[1];
         if (cmd === 0x03) {
           sawUdpAssociateCmd = true;
+          if (rejectAssociation) {
+            stage = 2;
+            // Give the first send time to queue before the proxy rejects UDP.
+            setTimeout(() => {
+              if (sock.destroyed) return;
+              rejectedAssociations++;
+              sock.end(Buffer.from([5, 7, 0, 1, 0, 0, 0, 0, 0, 0]));
+            }, 150);
+            return;
+          }
           const reply = Buffer.from([
             0x05, 0x00, 0x00, 0x01,
             127, 0, 0, 1,
@@ -775,6 +787,29 @@ test("P2 Real-Engine Offline Environment Coherence Gate (real hardware & Mojo IP
       countAfterRstStart,
       `RFC 1928 §7: UDP packets must halt immediately after TCP control RST (${udpFramedPackets - countAfterRstStart} leaked)`
     );
+
+    // A failed pending send can synchronously destroy the owning P2P socket.
+    // Chromium restarts a crashed network process, so a live browser alone
+    // does not prove that the original process survived the refusal.
+    rejectAssociation = true;
+    const refused = await clientE.sendCdp(pgE.pageId, "Runtime.evaluate", {
+      expression: `(async () => {
+        window.__pcRst.close();
+        const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:127.0.0.1:${udpRelayPort}" }] });
+        try {
+          pc.createDataChannel("denied");
+          await pc.setLocalDescription(await pc.createOffer());
+          await new Promise(r => setTimeout(r, 1100));
+          return true;
+        } finally { pc.close(); }
+      })()`,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    assert.equal(refused?.result?.value, true);
+    assert.ok(rejectedAssociations > 0, "Proxy never rejected a UDP association");
+    assert.doesNotMatch(stderrE.text, /Network service crashed|network process crashed|Received signal 11/i);
+    assert.equal(udpFramedPackets, countAfterRstStart, "Rejected UDP association transmitted data");
   } finally {
     try { await clientE.close(); } catch {}
     if (procE.exitCode === null) {

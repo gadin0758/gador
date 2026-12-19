@@ -47,6 +47,8 @@ source_set("agent_kernel") {
     "ui/agent_space_window.h",
     "ui/agent_view_window.cc",
     "ui/agent_view_window.h",
+    "ui/gador_background.cc",
+    "ui/gador_background.h",
     "ui/gador_ai_aura_overlay.cc",
     "ui/gador_ai_aura_overlay.h",
     "ui/gador_native_ui_config.cc",

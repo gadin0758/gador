@@ -1,3 +1,4 @@
+import { resolveDefaultSocketPath } from "../protocol/daemon-promote.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -308,11 +309,7 @@ function resolveGadorBinPath() {
 }
 
 export function resolveGadorSocketPath() {
-  if (process.env.AGENT_KERNEL_SOCKET) return process.env.AGENT_KERNEL_SOCKET;
-  if (process.env.XDG_RUNTIME_DIR) {
-    return path.join(process.env.XDG_RUNTIME_DIR, "gador", "ctl.sock");
-  }
-  return "/tmp/gador/ctl.sock";
+  return resolveDefaultSocketPath();
 }
 
 function sendJson(res, status, data) {
@@ -352,15 +349,20 @@ function normalizeDomainList(raw) {
 async function readJsonBody(req, maxBytes = 1024 * 1024) {
   const chunks = [];
   let total = 0;
-  for await (const chunk of req) {
+  // The default async iterator destroys an unfinished IncomingMessage on
+  // early return. Let HTTP drain the rest without buffering it so the 413
+  // and any subsequent request on this connection can finish normally.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     total += chunk.length;
-    if (total > maxBytes) {
-      const err = new Error("Request body too large");
-      err.status = 413;
-      err.code = "ERR_PAYLOAD_TOO_LARGE";
-      throw err;
-    }
+    if (total > maxBytes) break;
     chunks.push(chunk);
+  }
+  if (total > maxBytes) {
+    req.resume();
+    const err = new Error("Request body too large");
+    err.status = 413;
+    err.code = "ERR_PAYLOAD_TOO_LARGE";
+    throw err;
   }
   const text = Buffer.concat(chunks).toString("utf8");
   if (!text) return {};
@@ -1379,14 +1381,39 @@ export async function startGadorUiServer({
   };
 }
 
+// A launcher-owned bridge follows the actual singleton, not the short-lived
+// process that may have only forwarded a new window request. Never auto-boot
+// another kernel when the user chooses Exit.
+function followKernel(socketPath, stop) {
+  const deadline = Date.now() + 30000;
+  function connect() {
+    let attached = false;
+    const socket = net.createConnection(socketPath);
+    socket.once("connect", () => {
+      attached = true;
+      socket.resume();
+    });
+    socket.on("error", () => socket.destroy());
+    socket.once("close", () => {
+      if (attached || Date.now() >= deadline) void stop();
+      else setTimeout(connect, 150);
+    });
+  }
+  connect();
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const ui = await startGadorUiServer();
   process.stdout.write(`[gador-ui] Control Console running at ${ui.url}\n`);
   process.stdout.write(`[gador-ui] Connected socket: ${resolveGadorSocketPath()}\n`);
+  let stopping = false;
   const stop = async () => {
+    if (stopping) return;
+    stopping = true;
     await ui.close();
     process.exit(0);
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
+  if (process.env.GADOR_UI_FOLLOW_KERNEL === "1") followKernel(resolveGadorSocketPath(), stop);
 }

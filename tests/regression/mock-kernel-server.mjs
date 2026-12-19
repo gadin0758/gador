@@ -594,7 +594,8 @@ export class MockAgentKernelServer {
       .toLowerCase()
       .replace(/^(view-source:)+/, "");
     if (
-      /^(chrome|chrome-untrusted|chrome-extension|chrome-search|devtools|file|filesystem|javascript):|^blob:(chrome|file):/.test(
+      /^data:(text\/html|image\/svg\+xml|application\/xhtml)/.test(normUrl) ||
+      /^(chrome|chrome-untrusted|chrome-extension|chrome-search|devtools|file|filesystem|javascript|vbscript):|^blob:(chrome|file):/.test(
         normUrl
       )
     ) {
@@ -1247,10 +1248,7 @@ export class MockAgentKernelServer {
           this.#fail("ERR_DOMAIN_DENIED", "CDP domain/method blocked to protect passwords, payment methods, and local files");
         }
         if (cdpMethod === "Page.navigate") {
-          const navUrl = String(params.cdpParams?.url || "").trim().toLowerCase().replace(/^(view-source:)+/, "");
-          if (/^(chrome|chrome-untrusted|chrome-extension|chrome-search|devtools|file|filesystem|javascript):|^blob:(chrome|file):/.test(navUrl)) {
-            this.#fail("ERR_DOMAIN_DENIED", "Blocked internal or local navigation");
-          }
+          this.#assertUrlAllowed(params.cdpParams?.url);
         }
         const isSensitiveUrl = /\/(checkout|payment|payments|billing|wallet|credit-card|password|passwords|change-password|reset-password)(\/|$|\?)|checkout\.stripe\.com|pay\.google\.com|checkout\.paypal\.com/i.test(page.url || "");
         const isMutating = /^(Input\.|Runtime\.evaluate$|Runtime\.callFunctionOn$|DOM\.(focus|setAttributeValue|setAttributesAsText|setNodeValue|setOuterHTML)$)/.test(cdpMethod);

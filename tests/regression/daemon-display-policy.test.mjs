@@ -71,6 +71,7 @@ function createStubDist() {
     `#!/usr/bin/env node
 process.stdout.write(JSON.stringify({
   argv: process.argv.slice(2),
+  socket: process.env.AGENT_KERNEL_SOCKET,
   WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY || ""
 }));
 `,
@@ -453,18 +454,20 @@ test("daemon display policy: desktop modes are unaffected", () => {
   }
 });
 
-test("daemon display policy: memory and extension flags are still present", () => {
+test("daemon display policy: only pure headless uses the trimmed extensions and audio policy", () => {
   const stub = createStubDist();
   try {
     const noArg = runLauncher(stub, [], { WAYLAND_DISPLAY: "wayland-1" });
     assert.ok(noArg.argv.includes("--agent-daemon"));
     assertWaylandDaemon(noArg);
-    assertDaemonPolicyFlags(noArg.argv, stub.moduleExtensions);
+    assertNoDaemonPolicyFlags(noArg.argv.filter(a => a !== "--agent-daemon"));
+    assert.ok(noArg.argv.includes(`--load-extension=${stub.moduleExtensions}`));
 
     const mcp = runLauncher(stub, MCP_ARGS, { WAYLAND_DISPLAY: "wayland-1" });
     assert.ok(mcp.argv.includes("--agent-daemon"));
     assertWaylandDaemon(mcp);
-    assertDaemonPolicyFlags(mcp.argv, stub.moduleExtensions);
+    assertNoDaemonPolicyFlags(mcp.argv.filter(a => a !== "--agent-daemon"));
+    assert.ok(mcp.argv.includes(`--load-extension=${stub.moduleExtensions}`));
 
     const headless = runLauncher(stub, [], { GADOR_DAEMON_DISPLAY: "headless" });
     assert.ok(headless.argv.includes("--agent-daemon"));
@@ -541,4 +544,23 @@ test("daemon display policy (G1/R14): daemon_display_flags falls back to /run/us
   } finally {
     stub.cleanup();
   }
+});
+
+test("Launcher and tray agree on the session socket when XDG is omitted", t => {
+  const runtime = `/run/user/${process.getuid()}`;
+  const info = fs.lstatSync(runtime, { throwIfNoEntry: false });
+  if (!info?.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o777) !== 0o700) {
+    return t.skip("No private Linux runtime directory");
+  }
+  const stub = createStubDist();
+  t.after(stub.cleanup);
+  const env = { XDG_RUNTIME_DIR: undefined, GADOR_DAEMON_DISPLAY: "headless" };
+  const expected = path.join(runtime, "gador/ctl.sock");
+  const tray = spawnSync("python3", ["-B", "-c", "import gador_process; print(gador_process.resolve_paths()[1])"], {
+    cwd: path.join(REPO_ROOT, "clients/tray"), encoding: "utf8", env: { PATH: process.env.PATH },
+  });
+  assert.equal(tray.status, 0, tray.stderr);
+  assert.deepEqual([runLauncher(stub, [], env).socket, tray.stdout.trim()], [expected, expected]);
+  assert.equal(runLauncher(stub, [], { ...env, AGENT_KERNEL_SOCKET: "/manual" }).socket, "/manual");
+  assert.equal(runLauncher(stub, [], { ...env, XDG_RUNTIME_DIR: "" }).socket, undefined);
 });

@@ -59,15 +59,21 @@ done
 # 2. Incrementally sync MCP server, CLI, UI console shell, native AI lightfield extension, universal plugin SDK, protocol schema, site plugins, and gador Agent Skill
 sync_path "$REPO_ROOT/clients/protocol/" "$DIST_DIR/clients/protocol/"
 sync_path "$REPO_ROOT/clients/mcp-server/" "$DIST_DIR/clients/mcp-server/"
+reader_src="$REPO_ROOT/sources/chromium-158.0.8127.36/third_party/readability/src"
+if [[ -f "$reader_src/Readability.js" ]]; then
+  node "$REPO_ROOT/scripts/stage-reader.mjs" "$reader_src" "$DIST_DIR"
+fi
 sync_path "$REPO_ROOT/clients/cli/" "$DIST_DIR/clients/cli/"
 sync_path "$REPO_ROOT/clients/ui/" "$DIST_DIR/clients/ui/"
 sync_path "$REPO_ROOT/clients/extension/" "$DIST_DIR/clients/extension/"
 sync_path "$REPO_ROOT/clients/plugin/" "$DIST_DIR/clients/plugin/"
 sync_path "$REPO_ROOT/clients/site-plugins/" "$DIST_DIR/clients/site-plugins/"
 sync_path "$REPO_ROOT/clients/skills/gador/" "$DIST_DIR/clients/skills/gador/"
-if [[ -d "$REPO_ROOT/clients/tray" ]]; then
-  sync_path "$REPO_ROOT/clients/tray/" "$DIST_DIR/clients/tray/"
-fi
+# Retain only the on-demand diagnostic helper. Retire old bundle artifacts
+# even on machines without rsync.
+mkdir -p "$DIST_DIR/clients/tray"
+cp -f "$REPO_ROOT/clients/tray/gador_process.py" "$DIST_DIR/clients/tray/"
+rm -f -- "$DIST_DIR/bin/gador-bg" "$DIST_DIR/clients/tray/gador-bg-window.py"
 sync_path "$REPO_ROOT/modules/" "$DIST_DIR/modules/"
 if [ -d "$REPO_ROOT/assets" ]; then
   mkdir -p "$DIST_DIR/assets"
@@ -83,6 +89,16 @@ ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
 export LD_LIBRARY_PATH="$ROOT/lib/gador-engine${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export CHROME_DESKTOP="gador.desktop"
 export CHROME_VERSION_EXTRA="Gador"
+
+# Match the Node clients when an MCP host strips XDG_RUNTIME_DIR. Leave the
+# display environment untouched and respect explicit socket/session overrides.
+if [[ -z "${AGENT_KERNEL_SOCKET:-}" && ! -v XDG_RUNTIME_DIR ]]; then
+  runtime_dir="/run/user/$UID"
+  if [[ -d "$runtime_dir" && ! -L "$runtime_dir" && -O "$runtime_dir" &&
+        "$(stat -c %a -- "$runtime_dir" 2>/dev/null)" == 700 ]]; then
+    export AGENT_KERNEL_SOCKET="$runtime_dir/gador/ctl.sock"
+  fi
+fi
 
 # Guard against Linux 108-byte AF_UNIX sun_path limit when spawned with a deep TMPDIR
 if [ -n "${TMPDIR:-}" ] && [ "${#TMPDIR}" -gt 48 ]; then
@@ -147,21 +163,18 @@ supersede_headless_daemon() {
     local cmdline should_supersede=0
     cmdline="$(tr '\0' ' ' < "/proc/$lock_pid/cmdline" 2>/dev/null || true)"
     case "$cmdline" in
-      *--ozone-platform=headless*|*--agent-daemon*)
-        # 无窗口守护进程占着 SingletonLock，无法打开可见窗口，需优雅接管
+      *--gador-background*)
+        # A resident browser can display windows. Let Chromium forward the
+        # request even while IPC is starting or the UI thread is busy.
+        return 0
+        ;;
+      *--ozone-platform=headless*|*"--ozone-platform headless"*)
+        # Only a truly headless compositor cannot show a window.
         should_supersede=1
         ;;
       *gador-bin*)
-        # 若旧桌面进程对应的二进制已被覆盖升级（deleted），或 UDS 控制面已卡死无响应，
-        # 继续走 SingletonSocket 转发会导致新窗口永久呼不出/卡死；此时强制清理接管。
-        local exe_target=""
-        exe_target="$(readlink "/proc/$lock_pid/exe" 2>/dev/null || true)"
-        case "$exe_target" in
-          *" (deleted)")
-            should_supersede=1
-            ;;
-        esac
-        if [ "$should_supersede" -eq 0 ] && [ -f "$ROOT/clients/tray/gador_process.py" ] && command -v python3 >/dev/null 2>&1; then
+        # A replaced executable can still be serving a live session.
+        if [ -f "$ROOT/clients/tray/gador_process.py" ] && command -v python3 >/dev/null 2>&1; then
           case "$cmdline" in
             *--disable-agent-ipc*) ;;
             *)
@@ -216,11 +229,12 @@ has_disable_except() {
   return 1
 }
 
-is_headless_daemon() {
+uses_headless_platform() {
   local prev=""
   for arg in "$@"; do
     case "$arg" in
-      --agent-daemon|--ozone-platform=headless) return 0 ;;
+      --) break ;;
+      --headless|--headless=*|--ozone-platform=headless) return 0 ;;
     esac
     if [ "$prev" = "--ozone-platform" ] && [ "$arg" = "headless" ]; then
       return 0
@@ -230,14 +244,18 @@ is_headless_daemon() {
   return 1
 }
 
-# 守护开关：显式要求「无窗口常驻」的调用方参数（扩展 / 内存策略仍只看 is_headless_daemon）。
-has_daemon_switch() {
+has_switch() {
+  local switch="$1" arg
+  shift
   for arg in "$@"; do
-    case "$arg" in
-      --agent-daemon|--no-startup-window) return 0 ;;
-    esac
+    if [ "$arg" = "--" ]; then break; fi
+    if [ "$arg" = "$switch" ]; then return 0; fi
   done
   return 1
+}
+
+has_daemon_switch() {
+  has_switch --agent-daemon "$@" || has_switch --no-startup-window "$@"
 }
 
 # 调用方是否已经显式指定了 Ozone 平台（--ozone-platform=x 或 --ozone-platform x）。
@@ -639,93 +657,65 @@ maybe_autostart_vpn() {
   (node "$ROOT/clients/cli/gador-ctl.mjs" vpn auto-apply --socket "$sock" >/dev/null 2>&1 &)
 }
 
-maybe_autostart_bg_tray() {
-  local target_data_dir="$1"
-  local sock_path="$2"
-  shift 2 || true
-  if [ "${GADOR_BG_TRAY:-1}" = "0" ]; then
+# Both graphical startup paths can become an interactive desktop. The
+# native tray belongs to gador-bin. Only the settings bridge is a helper.
+RESIDENT_FLAGS=()
+SOCK="${AGENT_KERNEL_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/gador/ctl.sock}"
+prev=""
+for arg in "$@"; do
+  case "$arg" in
+    --agent-socket=*) SOCK="${arg#*=}" ;;
+    --) break ;;
+  esac
+  if [ "$prev" = "--agent-socket" ]; then SOCK="$arg"; fi
+  prev="$arg"
+done
+
+prepare_resident_browser() {
+  if has_switch --disable-agent-ipc "$@" ||
+     [[ "${AGENT_KERNEL_DISABLE_IPC:-}" == 1 || "${AGENT_KERNEL_DISABLE_IPC:-}" == true ]]; then
     return 0
   fi
-  if [ ! -x "$ROOT/bin/gador-bg" ] || [ ! -f "$ROOT/clients/tray/gador-bg-window.py" ]; then
-    return 0
-  fi
-  local flag prev=""
-  for flag in ${DAEMON_DISPLAY_FLAGS[@]+"${DAEMON_DISPLAY_FLAGS[@]}"}; do
-    if [ "$flag" = "--ozone-platform=headless" ]; then
-      return 0
-    fi
-  done
-  for flag in "$@"; do
-    if [ "$flag" = "--ozone-platform=headless" ]; then
-      return 0
-    fi
-    if [ "$prev" = "--ozone-platform" ] && [ "$flag" = "headless" ]; then
-      return 0
-    fi
-    prev="$flag"
-  done
-  if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
-    return 0
-  fi
-  if command -v setsid >/dev/null 2>&1; then
-    (setsid -f "$ROOT/bin/gador-bg" --tray --data-dir "$target_data_dir" --socket "$sock_path" </dev/null >/dev/null 2>&1 &)
-  else
-    (nohup "$ROOT/bin/gador-bg" --tray --data-dir "$target_data_dir" --socket "$sock_path" </dev/null >/dev/null 2>&1 &)
+  RESIDENT_FLAGS=(--gador-background)
+  if [ ! -f "$ROOT/clients/ui/server.mjs" ]; then return 0; fi
+  local port="${GADOR_UI_PORT:-43118}"
+  if ! node -e 'fetch("http://127.0.0.1:" + process.argv[1] + "/").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))' "$port" 2>/dev/null; then
+    AGENT_KERNEL_SOCKET="$SOCK" GADOR_UI_PORT="$port" GADOR_UI_FOLLOW_KERNEL=1 \
+      node "$ROOT/clients/ui/server.mjs" </dev/null >/dev/null 2>&1 &
   fi
 }
 
-# Default to desktop windowless daemon mode unless --desktop or explicit engine flags are passed
-if [ $# -eq 0 ]; then
-  maybe_autostart_vpn
-  daemon_ext_flags "$(load_extension_value)"
-  daemon_mem_flags
-  daemon_display_flags
-  daemon_privacy_flags
-  merge_daemon_feature_flags
-  SOCK="${AGENT_KERNEL_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/gador/ctl.sock}"
-  maybe_autostart_bg_tray "$GADOR_DATA_DIR" "$SOCK"
-  exec "$ROOT/lib/gador-engine/gador-bin" \
-    --agent-daemon \
-    "${DAEMON_DISPLAY_FLAGS[@]}" \
-    --user-data-dir="$GADOR_DATA_DIR" \
-    --class=gador \
-    "${MERGED_FEATURE_FLAGS[@]}" \
-    "${MOD_EXT_FLAGS[@]}" \
-    "${DAEMON_EXT_FLAGS[@]}" \
-    "${DAEMON_MEM_FLAGS[@]}" \
-    "${DAEMON_PRIVACY_EXTRA_FLAGS[@]}"
-elif [[ "${1:-}" == "--bg" || "${1:-}" == "--monitor" ]]; then
+desktop_extensions() {
+  EXT_FLAGS=()
+  if has_load_extension "$@"; then return 0; fi
+  local list="$MOD_EXTS"
+  if [ -d "$ROOT/clients/extension" ]; then
+    list="$ROOT/clients/extension${list:+,$list}"
+  fi
+  if [ -n "$list" ]; then EXT_FLAGS=(--load-extension="$list"); fi
+}
+
+# Keep the old switches as aliases, without starting the retired GTK panel.
+if [[ "${1:-}" == "--bg" || "${1:-}" == "--monitor" ]]; then
   shift
-  exec "$ROOT/bin/gador-bg" "$@"
+  if [ "${1:-}" != "--status" ]; then set -- --agent-daemon "$@"; fi
+fi
+if [ $# -eq 0 ]; then set -- --agent-daemon; fi
+if [ "${1:-}" = "--status" ]; then
+  shift
+  exec python3 -B "$ROOT/clients/tray/gador_process.py" "$@"
 elif [[ "${1:-}" == "--promote" ]]; then
   shift
   exec node "$ROOT/clients/cli/gador-promote.mjs" --launcher "$SELF" "$@"
 elif [ "${1:-}" = "--desktop" ]; then
   shift
-  SOCK="${AGENT_KERNEL_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/gador/ctl.sock}"
-  UI_PORT="${GADOR_UI_PORT:-43118}"
-  UI_URL="http://127.0.0.1:${UI_PORT}"
-  EXT_DIR="$ROOT/clients/extension"
   TARGET_DATA_DIR="$(extract_user_data_dir "$@")"
   mkdir -p "$TARGET_DATA_DIR"
 
-  # 0) If a headless --agent-daemon holds SingletonLock on this profile, stop it
-  #    cleanly before launching desktop mode so ProcessSingleton does not forward
-  #    the new-window request into an invisible headless Ozone compositor.
   supersede_headless_daemon "$TARGET_DATA_DIR" "$SOCK"
+  if ! uses_headless_platform "$@"; then prepare_resident_browser "$@"; fi
 
-  # 1) Ensure local Gador Optical Bridge & Console server is running on loopback (for AI lightfield overlay + Settings)
-  if ! node -e "fetch('${UI_URL}/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" 2>/dev/null; then
-    AGENT_KERNEL_SOCKET="$SOCK" GADOR_UI_PORT="$UI_PORT" node "$ROOT/clients/ui/server.mjs" >/dev/null 2>&1 &
-    for _ in $(seq 1 40); do
-      if node -e "fetch('${UI_URL}/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" 2>/dev/null; then
-        break
-      fi
-      sleep 0.1
-    done
-  fi
-
-  # 2) Launch REAL NATIVE Gador Browser directly in Gador's OWN ~/.config/gador profile (NEVER touches ~/.config/chromium!)
+  # Launch REAL NATIVE Gador Browser directly in Gador's OWN ~/.config/gador profile (NEVER touches ~/.config/chromium!)
   #    - Single-layer native C++ Views UI: native AI concentric halo + Stop-AI + Vertical Sidebar/Top Tab Bar + Incognito + R Settings
   #    - Opens cleanly onto Gador's New Tab Page (zero double-chrome, zero 127.0.0.1 in address bar)
   #    - Suppresses stale "Chromium 未正确关闭" crash-restore bubble on unclean restarts
@@ -779,32 +769,15 @@ elif [ "${1:-}" = "--desktop" ]; then
       }
     ' 2>/dev/null || true
   fi
-  EXT_FLAGS=()
-  EXT_LIST=""
-  if [ -d "$EXT_DIR" ]; then
-    EXT_LIST="$EXT_DIR"
-  fi
-  if [ -n "$MOD_EXTS" ]; then
-    if [ -n "$EXT_LIST" ]; then
-      EXT_LIST="${EXT_LIST},${MOD_EXTS}"
-    else
-      EXT_LIST="$MOD_EXTS"
-    fi
-  fi
-  if [ -n "$EXT_LIST" ]; then
-    EXT_FLAGS=(--load-extension="$EXT_LIST")
-  fi
+  desktop_extensions "$@"
   maybe_autostart_vpn
   DATA_DIR_FLAG=()
   if ! has_user_data_dir "$@"; then
     DATA_DIR_FLAG=(--user-data-dir="$TARGET_DATA_DIR")
   fi
-  if has_load_extension "$@"; then
-    EXT_FLAGS=()
-  fi
   configure_desktop_ime "$@"
   exec "$ROOT/lib/gador-engine/gador-bin" \
-    "${DATA_DIR_FLAG[@]}" \
+    "${DATA_DIR_FLAG[@]}" "${RESIDENT_FLAGS[@]}" \
     --class=gador \
     "${DESKTOP_IME_FLAGS[@]}" \
     "${IPV6_OPT_FLAGS[@]}" \
@@ -837,25 +810,33 @@ else
   else
     configure_desktop_ime "$@"
   fi
-  if is_headless_daemon "$@"; then
+  if uses_headless_platform "${DAEMON_DISPLAY_FLAGS[@]}" "$@"; then
     daemon_ext_flags "$(load_extension_value "$@")" "$@"
     daemon_mem_flags
+  elif has_daemon_switch "$@"; then
+    prepare_resident_browser "$@"
+    desktop_extensions "$@"
+    EXTRA_EXT=("${EXT_FLAGS[@]}")
+  fi
+  # ProcessSingleton receives the original argv, before PostEarlyInitialization
+  # can add this switch. A repeated background launch must not open a window.
+  if has_switch --agent-daemon "$@" && ! has_switch --no-startup-window "$@"; then
+    RESIDENT_FLAGS+=(--no-startup-window)
+  fi
+  if has_switch --agent-daemon "$@" || uses_headless_platform "$@"; then
     daemon_privacy_flags "$@"
     merge_daemon_feature_flags "$@"
     FEATURE_FLAGS=("${MERGED_FEATURE_FLAGS[@]}")
     CALLER_ARGS=("${FILTERED_CALLER_ARGS[@]}")
-    TARGET_DATA_DIR="$(extract_user_data_dir "$@")"
-    SOCK="${AGENT_KERNEL_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/gador/ctl.sock}"
-    maybe_autostart_bg_tray "$TARGET_DATA_DIR" "$SOCK" "$@"
   else
     FEATURE_FLAGS=("${IPV6_OPT_FLAGS[@]}")
     CALLER_ARGS=("$@")
   fi
   maybe_autostart_vpn
   if has_user_data_dir "$@"; then
-    exec "$ROOT/lib/gador-engine/gador-bin" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${FEATURE_FLAGS[@]}" "${EXTRA_EXT[@]}" "${DAEMON_EXT_FLAGS[@]}" "${DAEMON_MEM_FLAGS[@]}" "${DAEMON_DISPLAY_FLAGS[@]}" "${DAEMON_PRIVACY_EXTRA_FLAGS[@]}" "${CALLER_ARGS[@]}"
+    exec "$ROOT/lib/gador-engine/gador-bin" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${FEATURE_FLAGS[@]}" "${EXTRA_EXT[@]}" "${DAEMON_EXT_FLAGS[@]}" "${DAEMON_MEM_FLAGS[@]}" "${DAEMON_DISPLAY_FLAGS[@]}" "${RESIDENT_FLAGS[@]}" "${DAEMON_PRIVACY_EXTRA_FLAGS[@]}" "${CALLER_ARGS[@]}"
   else
-    exec "$ROOT/lib/gador-engine/gador-bin" --user-data-dir="$GADOR_DATA_DIR" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${FEATURE_FLAGS[@]}" "${EXTRA_EXT[@]}" "${DAEMON_EXT_FLAGS[@]}" "${DAEMON_MEM_FLAGS[@]}" "${DAEMON_DISPLAY_FLAGS[@]}" "${DAEMON_PRIVACY_EXTRA_FLAGS[@]}" "${CALLER_ARGS[@]}"
+    exec "$ROOT/lib/gador-engine/gador-bin" --user-data-dir="$GADOR_DATA_DIR" --class=gador "${DESKTOP_IME_FLAGS[@]}" "${FEATURE_FLAGS[@]}" "${EXTRA_EXT[@]}" "${DAEMON_EXT_FLAGS[@]}" "${DAEMON_MEM_FLAGS[@]}" "${DAEMON_DISPLAY_FLAGS[@]}" "${RESIDENT_FLAGS[@]}" "${DAEMON_PRIVACY_EXTRA_FLAGS[@]}" "${CALLER_ARGS[@]}"
   fi
 fi
 EOF
@@ -898,15 +879,6 @@ exec node "$ROOT/modules/cli.mjs" "$@"
 EOF
 chmod +x "$DIST_DIR/bin/gador-mod"
 
-cat > "$DIST_DIR/bin/gador-bg" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-SELF="$(readlink -f "$0")"
-ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
-exec python3 "$ROOT/clients/tray/gador-bg-window.py" "$@"
-EOF
-chmod +x "$DIST_DIR/bin/gador-bg"
-
 echo "[OK] Packaged gador at: $DIST_DIR"
 echo "  - Windowless daemon: $DIST_DIR/bin/gador            (default: --agent-daemon)"
 echo "  - Desktop UI mode:   $DIST_DIR/bin/gador --desktop"
@@ -914,6 +886,6 @@ echo "  - Web Console Shell: $DIST_DIR/bin/gador-ui         (http://127.0.0.1:43
 echo "  - MCP Server:        $DIST_DIR/bin/gador-mcp"
 echo "  - Shell CLI:         $DIST_DIR/bin/gador-ctl"
 echo "  - Module Manager:    $DIST_DIR/bin/gador-mod        (custom modules & settings)"
-echo "  - Background Control:$DIST_DIR/bin/gador-bg         (tray & process control)"
+echo "  - Browser status:    $DIST_DIR/bin/gador --status"
 echo "  - Agent Plugin:      $DIST_DIR/clients/plugin/plugin.json"
 echo "  - Agent Skill:       $DIST_DIR/clients/skills/gador/SKILL.md"

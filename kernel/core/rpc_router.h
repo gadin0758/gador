@@ -28,6 +28,12 @@ class RpcRouter {
   explicit RpcRouter(EventCallback on_event = {},
                      RuntimeMode runtime_mode = RuntimeMode::kDesktop);
 
+  // Set before serving. Both callbacks enqueue only and never re-enter the router.
+  using Delivery = std::function<void(uint64_t, const std::string&)>;
+  void SetDelivery(Delivery delivery, std::function<void(uint64_t)> mark_agent) {
+    deliver_ = std::move(delivery);
+    mark_agent_ = std::move(mark_agent);
+  }
   void SetRuntimeMode(RuntimeMode mode);
   RuntimeMode runtime_mode() const;
   void SetViewMountAvailable(bool available);
@@ -66,7 +72,11 @@ class RpcRouter {
       int64_t timestamp_ms);
 
  private:
-  void EmitEvent(const std::string& event_name, const std::string& params_json);
+  std::optional<uint64_t> PageRecipient(const std::string& pid) const;
+  void EmitEvent(const std::string& event_name, const std::string& params_json,
+                 std::optional<uint64_t> target = std::nullopt);
+  Delivery deliver_;
+  std::function<void(uint64_t)> mark_agent_;
 
   mutable std::mutex mu_;
   KernelState state_;

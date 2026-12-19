@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import path from "node:path";
 import { AgentKernelClient } from "../protocol/index.mjs";
 import {
   promoteAndExecuteTakeover,
   promoteDaemon,
+  resolveDefaultSocketPath,
 } from "../protocol/daemon-promote.mjs";
 import {
   getMediaWatchState,
@@ -32,12 +32,7 @@ import {
 import { getVpnStoreState } from "../protocol/vpn-store.mjs";
 
 function resolveSocketPath(flagValue) {
-  if (flagValue) return flagValue;
-  if (process.env.AGENT_KERNEL_SOCKET) return process.env.AGENT_KERNEL_SOCKET;
-  if (process.env.XDG_RUNTIME_DIR) {
-    return path.join(process.env.XDG_RUNTIME_DIR, "gador", "ctl.sock");
-  }
-  return "/tmp/gador/ctl.sock";
+  return flagValue || resolveDefaultSocketPath();
 }
 
 // Global cross-site login/verification allowlist subcommands (host-only RPCs).

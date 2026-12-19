@@ -125,7 +125,7 @@
  
          if (browser_defaults::kShowExitMenuItem) {
 -          section.AddAction(kActionExit);
-+          section.AddAction(kActionExit, {.text_override = u"退出"});
++          section.AddAction(kActionExit, {.text_override = u"退出 Gador"});
          }
  
  #if !BUILDFLAG(IS_CHROMEOS)

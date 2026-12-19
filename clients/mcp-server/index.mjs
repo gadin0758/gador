@@ -7,18 +7,9 @@ import path from "node:path";
 import {
   isPromoteLockHeld,
   resolveDefaultDataDir,
+  resolveDefaultSocketPath,
 } from "../protocol/daemon-promote.mjs";
 import { GadorMcpServer } from "./server.mjs";
-
-function resolveSocketPath() {
-  if (process.env.AGENT_KERNEL_SOCKET) {
-    return process.env.AGENT_KERNEL_SOCKET;
-  }
-  if (process.env.XDG_RUNTIME_DIR) {
-    return path.join(process.env.XDG_RUNTIME_DIR, "gador", "ctl.sock");
-  }
-  return "/tmp/gador/ctl.sock";
-}
 
 function findGadorLauncher() {
   const candidates = [
@@ -146,7 +137,7 @@ async function ensureKernelSocketReady(socketPath) {
   }
 }
 
-const socketPath = resolveSocketPath();
+const socketPath = resolveDefaultSocketPath();
 const server = new GadorMcpServer({
   socketPath,
   autoReconnect: true,

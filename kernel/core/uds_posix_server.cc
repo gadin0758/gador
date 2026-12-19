@@ -15,7 +15,8 @@
 
 namespace agent_kernel::core {
 
-UdsPosixServer::ClientChannel::ClientChannel(int socket_fd) : fd(socket_fd) {}
+UdsPosixServer::ClientChannel::ClientChannel(int socket_fd, uint64_t id)
+    : connection_id(id), fd(socket_fd) {}
 
 UdsPosixServer::ClientChannel::~ClientChannel() {
   if (fd >= 0) {
@@ -206,7 +207,27 @@ void UdsPosixServer::EnqueueReply(const std::shared_ptr<ClientChannel>& channel,
   WakeWriter();
 }
 
+void UdsPosixServer::MarkAgent(uint64_t connection_id) {
+  std::lock_guard<std::mutex> lock(clients_mu_);
+  for (const auto& c : clients_) {
+    if (c->connection_id == connection_id) {
+      c->agent = true;
+      return;
+    }
+  }
+}
+
+void UdsPosixServer::SendEventTo(uint64_t connection_id,
+                                 const std::string& event_json) {
+  QueueEvent(connection_id, event_json);
+}
+
 void UdsPosixServer::Broadcast(const std::string& event_json) {
+  QueueEvent(std::nullopt, event_json);
+}
+
+void UdsPosixServer::QueueEvent(std::optional<uint64_t> recipient,
+                                const std::string& event_json) {
   auto frame = EncodeFrame(event_json);
   if (frame.empty() || !running_.load(std::memory_order_acquire)) {
     return;
@@ -220,6 +241,8 @@ void UdsPosixServer::Broadcast(const std::string& event_json) {
     std::lock_guard<std::mutex> lock(clients_mu_);
     for (const auto& c : clients_) {
       if (!c || c->dead.load(std::memory_order_acquire)) continue;
+      if (recipient && (*recipient == 0 ? c->agent : c->connection_id != *recipient))
+        continue;
       std::lock_guard<std::mutex> qlock(c->mu);
       if (frame.size() > kMaxEventQueueBytes) {
         continue;
@@ -371,7 +394,7 @@ void UdsPosixServer::AcceptLoop() {
         ::close(client_fd);
         continue;
       }
-      auto channel = std::make_shared<ClientChannel>(client_fd);
+      auto channel = std::make_shared<ClientChannel>(client_fd, conn_id);
       clients_.push_back(channel);
       auto done_flag = std::make_shared<std::atomic<bool>>(false);
       WorkerSlot slot;

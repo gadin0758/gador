@@ -11,7 +11,7 @@ import { encodeFrame, FrameDecoder } from "../../clients/protocol/framing.mjs";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const PACKAGE_SCRIPT = path.join(REPO_ROOT, "scripts", "package-gador.sh");
 const TRAY_DIR = path.join(REPO_ROOT, "clients", "tray");
-const BG_WINDOW_SCRIPT = path.join(TRAY_DIR, "gador-bg-window.py");
+
 
 function readLauncherSource() {
   const lines = fs.readFileSync(PACKAGE_SCRIPT, "utf8").split("\n");
@@ -91,33 +91,10 @@ function createStubDistWithBg() {
   const launcher = path.join(binDir, "gador");
   fs.writeFileSync(launcher, readLauncherSource(), { mode: 0o755 });
 
-  // 占位 clients/tray/gador-bg-window.py（maybe_autostart_bg_tray 会检查其存在）
-  fs.writeFileSync(path.join(trayDir, "gador-bg-window.py"), "#!/usr/bin/env python3\n", {
-    mode: 0o755,
-  });
-
-  // Stub bin/gador-bg：既输出 JSON 到 stdout（供 --bg/--monitor 同步断言），
-  // 也在设置了 STUB_BG_MARKER 时原子写入参数文件（供异步 --tray 断言）。
-  const stubBg = path.join(binDir, "gador-bg");
-  fs.writeFileSync(
-    stubBg,
-    `#!/usr/bin/env node
-const fs = require("fs");
-const payload = JSON.stringify({
-  argv: process.argv.slice(2),
-  WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY || "",
-  DISPLAY: process.env.DISPLAY || "",
-});
-const marker = process.env.STUB_BG_MARKER;
-if (marker) {
-  const tmp = marker + ".tmp." + process.pid;
-  fs.writeFileSync(tmp, payload, "utf8");
-  fs.renameSync(tmp, marker);
-}
-process.stdout.write(payload);
-`,
-    { mode: 0o755 }
-  );
+  fs.copyFileSync(path.join(TRAY_DIR, "gador_process.py"), path.join(trayDir, "gador_process.py"));
+  // Leftovers from an older installation must never start, even on Wayland.
+  fs.writeFileSync(path.join(trayDir, "gador-bg-window.py"), "");
+  fs.writeFileSync(path.join(binDir, "gador-bg"), '#!/bin/sh\ntouch "$HOME/old-panel"\n', { mode: 0o755 });
 
   // Stub lib/gador-engine/gador-bin
   const stubEngine = path.join(engineDir, "gador-bin");
@@ -716,145 +693,82 @@ print(json.dumps(res))
 });
 
 // ============================================================================
-// G4 — CLI --status & headless guard + Stub launcher integration
+// G4 — Browser-owned tray, diagnostics and bridge lifetime
 // ============================================================================
-test("G4: CLI --status JSON output and headless display guard", () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gador-g4-cli-"));
-  const emptyDataDir = path.join(tmpDir, "empty-profile");
-  const missingSock = path.join(tmpDir, "missing.sock");
-  fs.mkdirSync(emptyDataDir, { recursive: true });
-
+test("G4: status remains available without the removed GTK window or a running browser", () => {
+  const stub = createStubDistWithBg();
   try {
-    // 1) --status 无头输出合法 JSON
-    const statusRes = spawnSync(
-      "python3",
-      [BG_WINDOW_SCRIPT, "--status", "--data-dir", emptyDataDir, "--socket", missingSock],
-      {
-        env: { PATH: process.env.PATH || "/usr/bin:/bin", HOME: tmpDir },
-        encoding: "utf8",
-        timeout: 10000,
-      }
-    );
-    assert.equal(statusRes.error, undefined);
-    assert.equal(statusRes.status, 0, `--status exited ${statusRes.status}: ${statusRes.stderr}`);
-    const parsed = JSON.parse(statusRes.stdout);
-    assert.equal(parsed.running, false);
-    assert.equal(parsed.mode, "stopped");
-    assert.equal(parsed.uds.reachable, false);
-
-    // 2) 无 WAYLAND_DISPLAY 且无 DISPLAY 时，直接启动 GUI 模式应非零退出并输出清晰 stderr
-    const headlessRes = spawnSync(
-      "python3",
-      [BG_WINDOW_SCRIPT, "--data-dir", emptyDataDir, "--socket", missingSock],
-      {
-        env: { PATH: process.env.PATH || "/usr/bin:/bin", HOME: tmpDir },
-        encoding: "utf8",
-        timeout: 10000,
-      }
-    );
-    assert.equal(headlessRes.error, undefined);
-    assert.notEqual(headlessRes.status, 0, "GUI launch without display must exit non-zero");
-    assert.match(
-      headlessRes.stderr,
-      /WAYLAND_DISPLAY|DISPLAY|图形会话/,
-      `expected clear display guard message on stderr, got: ${headlessRes.stderr}`
-    );
+    for (const args of [["--status"], ["--bg", "--status"], ["--monitor", "--status"]]) {
+      const res = spawnSync(stub.launcher, [...args, "--data-dir", stub.tmpDir,
+        "--socket", path.join(stub.tmpDir, "none.sock")], {
+        env: { PATH: process.env.PATH, HOME: stub.tmpDir, XDG_RUNTIME_DIR: stub.runtimeDir },
+        encoding: "utf8", timeout: 10000,
+      });
+      assert.equal(res.status, 0, res.stderr);
+      const status = JSON.parse(res.stdout);
+      assert.equal(status.running, false);
+      assert.equal(status.mode, "stopped");
+      assert.equal(status.uds.reachable, false);
+    }
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    stub.cleanup();
   }
 });
 
-test("G4: bin/gador launcher forwards --bg/--monitor and autostart-triggers bg tray with guards", async () => {
+test("G4: graphical launches use the browser tray and never start a leftover panel", async () => {
   const stub = createStubDistWithBg();
-  const baseEnv = () => ({
-    PATH: process.env.PATH || "/usr/bin:/bin",
-    HOME: stub.tmpDir,
-    XDG_CONFIG_HOME: path.join(stub.tmpDir, "cfg"),
-    XDG_RUNTIME_DIR: stub.runtimeDir,
-    GADOR_VPN_NO_AUTO: "1",
-  });
-
   try {
-    // 1) gador --bg --status -> 转发给 bin/gador-bg --status
-    const bgRes = spawnSync(stub.launcher, ["--bg", "--status"], {
-      env: baseEnv(),
-      encoding: "utf8",
-      timeout: 10000,
+    const env = {
+      PATH: process.env.PATH, HOME: stub.tmpDir, XDG_RUNTIME_DIR: stub.runtimeDir,
+      GADOR_VPN_NO_AUTO: "1", WAYLAND_DISPLAY: "wayland-1",
+    };
+    for (const args of [[], ["--agent-daemon"], ["--bg"], ["--monitor"], ["--desktop"],
+        ["--agent-daemon", "--ozone-platform=x11"], ["--no-startup-window"]]) {
+      const res = spawnSync(stub.launcher, args, { env, encoding: "utf8", timeout: 15000 });
+      assert.equal(res.status, 0, res.stderr);
+      const { argv } = JSON.parse(res.stdout);
+      assert.ok(argv.includes("--gador-background"), args.join(" ") || "default launch");
+      assert.equal(argv.includes("--no-startup-window"), args[0] !== "--desktop");
+      assert.ok(!argv.includes("--mute-audio"));
+    }
+    const res = spawnSync(stub.launcher, ["--agent-daemon", "--ozone-platform=headless"], {
+      env, encoding: "utf8", timeout: 10000,
     });
-    assert.equal(bgRes.status, 0, `--bg failed: ${bgRes.stderr}`);
-    assert.deepEqual(JSON.parse(bgRes.stdout).argv, ["--status"]);
-
-    // 2) gador --monitor --foo -> 转发给 bin/gador-bg --foo
-    const monRes = spawnSync(stub.launcher, ["--monitor", "--foo"], {
-      env: baseEnv(),
-      encoding: "utf8",
-      timeout: 10000,
-    });
-    assert.equal(monRes.status, 0, `--monitor failed: ${monRes.stderr}`);
-    assert.deepEqual(JSON.parse(monRes.stdout).argv, ["--foo"]);
-
-    // 3) 默认 Wayland daemon 应自动触发 bin/gador-bg --tray --data-dir ... --socket ...
-    const markerWayland = path.join(stub.tmpDir, "tray-wayland.json");
-    const expectedDataDir = path.join(stub.tmpDir, "cfg", "gador");
-    const expectedSocket = path.join(stub.runtimeDir, "gador", "ctl.sock");
-    const daemonRes = spawnSync(stub.launcher, [], {
-      env: {
-        ...baseEnv(),
-        WAYLAND_DISPLAY: "wayland-1",
-        STUB_BG_MARKER: markerWayland,
-      },
-      encoding: "utf8",
-      timeout: 10000,
-    });
-    assert.equal(daemonRes.status, 0, `default daemon failed: ${daemonRes.stderr}`);
-    const markerContent = await waitForFile(markerWayland, 2500, 25);
-    assert.ok(markerContent, "expected bin/gador-bg to be autostarted in Wayland daemon mode");
-    const trayPayload = JSON.parse(markerContent);
-    assert.deepEqual(trayPayload.argv, [
-      "--tray",
-      "--data-dir",
-      expectedDataDir,
-      "--socket",
-      expectedSocket,
-    ]);
-
-    // 4) GADOR_BG_TRAY=0 禁止自动拉起 bin/gador-bg
-    const markerDisabled = path.join(stub.tmpDir, "tray-disabled.json");
-    const disabledRes = spawnSync(stub.launcher, [], {
-      env: {
-        ...baseEnv(),
-        WAYLAND_DISPLAY: "wayland-1",
-        GADOR_BG_TRAY: "0",
-        STUB_BG_MARKER: markerDisabled,
-      },
-      encoding: "utf8",
-      timeout: 10000,
-    });
-    assert.equal(disabledRes.status, 0, `GADOR_BG_TRAY=0 failed: ${disabledRes.stderr}`);
-    await sleep(300);
-    assert.equal(fs.existsSync(markerDisabled), false, "bin/gador-bg must NOT be invoked when GADOR_BG_TRAY=0");
-
-    // 5) GADOR_DAEMON_DISPLAY=headless 禁止自动拉起 bin/gador-bg
-    const markerHeadless = path.join(stub.tmpDir, "tray-headless.json");
-    const headlessRes = spawnSync(stub.launcher, [], {
-      env: {
-        ...baseEnv(),
-        WAYLAND_DISPLAY: "wayland-1",
-        GADOR_DAEMON_DISPLAY: "headless",
-        STUB_BG_MARKER: markerHeadless,
-      },
-      encoding: "utf8",
-      timeout: 10000,
-    });
-    assert.equal(headlessRes.status, 0, `headless daemon failed: ${headlessRes.stderr}`);
-    await sleep(300);
-    assert.equal(
-      fs.existsSync(markerHeadless),
-      false,
-      "bin/gador-bg must NOT be invoked in headless daemon mode"
-    );
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(!JSON.parse(res.stdout).argv.includes("--gador-background"));
+    assert.equal(await waitForFile(path.join(stub.tmpDir, "old-panel"), 300), null);
   } finally {
     stub.cleanup();
+  }
+});
+
+test("G4: auto-started settings bridge exits when its own kernel disconnects", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gador-ui-lifetime-"));
+  const sock = path.join(dir, "ctl.sock");
+  const kernel = net.createServer();
+  let conn;
+  const child = spawn(process.execPath, [path.join(REPO_ROOT, "clients/ui/server.mjs")], {
+    env: { PATH: process.env.PATH, HOME: dir, AGENT_KERNEL_SOCKET: sock,
+      GADOR_UI_PORT: "0", GADOR_UI_FOLLOW_KERNEL: "1" },
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  try {
+    const exited = new Promise(resolve => child.once("exit", resolve));
+    const untilTimeout = (promise) => Promise.race([promise, sleep(2500).then(() => "timeout")]);
+    await untilTimeout(new Promise(resolve => child.stdout.once("data", resolve)));
+    const connected = new Promise(resolve => kernel.once("connection", socket => {
+      conn = socket;
+      resolve(true);
+    }));
+    kernel.listen(sock);
+    assert.equal(await untilTimeout(connected), true);
+    conn.end();
+    assert.equal(await untilTimeout(exited), 0);
+  } finally {
+    if (child.exitCode === null) child.kill();
+    conn?.destroy();
+    kernel.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -981,6 +895,22 @@ test("G6: launcher supersedes stuck unresponsive desktop gador-bin and dead lock
       assert.equal(healthyRes.status, 0, `healthy desktop check failed: ${healthyRes.stderr}`);
       assert.ok(isPidAlive(healthyProc.pid), "healthy responsive desktop gador-bin MUST stay alive");
       assert.ok(fs.lstatSync(healthyLock).isSymbolicLink(), "healthy SingletonLock MUST remain intact");
+
+      // Another --desktop launch during startup or a slow RPC should forward
+      // through Chromium's SingletonSocket, preserving the resident profile.
+      const bgDir = path.join(tmpDir, "bg-data");
+      fs.mkdirSync(bgDir);
+      const bg = spawn(fakeGadorBin, ["-c", "import time; time.sleep(60)",
+        "--agent-daemon", "--gador-background", "--ozone-platform=wayland",
+        `--user-data-dir=${bgDir}`], { stdio: "ignore" });
+      procs.push(bg);
+      await sleep(150);
+      const lock = path.join(bgDir, "SingletonLock");
+      fs.symlinkSync(`${os.hostname()}-${bg.pid}`, lock);
+      const result = await runSupersede(bgDir, path.join(tmpDir, "starting.sock"));
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(isPidAlive(bg.pid), "display-capable background browser was killed");
+      assert.equal(fs.readlinkSync(lock), `${os.hostname()}-${bg.pid}`);
     } finally {
       await new Promise((resolve) => mockUds.close(resolve));
     }

@@ -103,11 +103,26 @@ export function resolveDefaultDataDir(env = process.env) {
   );
 }
 
-export function resolveDefaultSocketPath(env = process.env) {
-  return (
-    env.AGENT_KERNEL_SOCKET ||
-    path.join(env.XDG_RUNTIME_DIR || "/tmp", "gador", "ctl.sock")
-  );
+export function resolveDefaultSocketPath(env = process.env, options = {}) {
+  if (env.AGENT_KERNEL_SOCKET) return env.AGENT_KERNEL_SOCKET;
+  let runtime = env.XDG_RUNTIME_DIR;
+  // Some MCP hosts strip XDG variables. Never override an explicit session
+  // (including an empty one) or follow a symlink to another user's directory.
+  if (runtime === undefined) {
+    const { uid = process.getuid?.(), fsModule = fs } = options;
+    if (uid !== undefined) {
+      const dir = `/run/user/${uid}`;
+      try {
+        const stat = fsModule.lstatSync(dir);
+        if (stat.isDirectory() && stat.uid === uid && (stat.mode & 0o777) === 0o700) {
+          runtime = dir;
+        }
+      } catch {
+        // Non-systemd sessions may have no per-user runtime directory.
+      }
+    }
+  }
+  return path.join(runtime || "/tmp", "gador", "ctl.sock");
 }
 
 export function resolveDefaultLauncherBin(env = process.env) {

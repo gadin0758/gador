@@ -13,6 +13,12 @@ function createOriginAHandler(getOriginB) {
   return (req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
 
+    if (url.pathname === "/form-field") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(htmlPage("Field focus", '<form><input id="pw" type="password" autocomplete="current-password"></form>'));
+      return;
+    }
+
     if (url.pathname === "/auth/login") {
       const user = url.searchParams.get("user") || "alice";
       res.writeHead(200, {

@@ -9,6 +9,7 @@ import { getMediaWatchState } from "../protocol/media-watch-store.mjs";
 import { getPrivacyShieldState } from "../protocol/privacy-shield-store.mjs";
 import { getVpnStoreState } from "../protocol/vpn-store.mjs";
 import { executeSitePlugin, loadSitePlugins } from "./site-plugins.mjs";
+import { PageWatches, watchPageId, watchTool } from "./page-watch.mjs";
 import { CORE_MCP_TOOLS } from "./tools.mjs";
 
 const MCP_PROTOCOL_VERSION = "2024-11-05";
@@ -73,6 +74,8 @@ export class GadorMcpServer {
   #sitePlugins;
   #toolMap = new Map();
   #agentName;
+  #watches;
+  #sendUpdate = null;
   #agentId = null;
   #leaseTtlMs;
   #autoRegister;
@@ -116,7 +119,9 @@ export class GadorMcpServer {
     });
     this.#sitePlugins = loadSitePlugins(pluginsDir);
 
-    for (const tool of CORE_MCP_TOOLS) {
+    this.#watches = new PageWatches(this.#client, () => this.#agentId,
+      uri => this.#sendUpdate?.(uri));
+    for (const tool of [...CORE_MCP_TOOLS, watchTool]) {
       this.#toolMap.set(tool.name, { kind: "core", def: tool });
     }
     for (const plugin of this.#sitePlugins) {
@@ -166,6 +171,7 @@ export class GadorMcpServer {
   }
 
   async close() {
+    this.#watches.clear();
     if (this.#heartbeatTimer) {
       clearInterval(this.#heartbeatTimer);
       this.#heartbeatTimer = null;
@@ -237,7 +243,7 @@ export class GadorMcpServer {
           protocolVersion: MCP_PROTOCOL_VERSION,
           capabilities: {
             tools: { listChanged: false },
-            resources: { subscribe: false, listChanged: false },
+            resources: { subscribe: true, listChanged: false },
             prompts: { listChanged: false },
           },
           serverInfo: SERVER_INFO,
@@ -279,6 +285,7 @@ export class GadorMcpServer {
             // socket path to relaunch it and a hook to re-register the agent
             // lease after the kernel comes back. Two-argument tools ignore it.
             const toolContext = {
+              watches: this.#watches,
               socketPath: this.#socketPath || this.#client?.socketPath,
               onAfterPromote: async () => {
                 this.#agentId = null;
@@ -329,6 +336,22 @@ export class GadorMcpServer {
           };
         }
       }
+
+      case "resources/templates/list":
+        return { resourceTemplates: [{
+          uriTemplate: "gador://changes/{pageId}", name: "Assigned page changes",
+          description: "Subscribe to an owned page, then read recent change metadata.",
+          mimeType: "application/json",
+        }] };
+      case "resources/subscribe": {
+        const pageId = watchPageId(params.uri);
+        if (!this.#agentId) await this.#ensureRegistered();
+        await this.#watches.start(pageId, true);
+        return {};
+      }
+      case "resources/unsubscribe":
+        this.#watches.unsubscribe(watchPageId(params.uri));
+        return {};
 
       case "resources/list":
         return {
@@ -386,6 +409,10 @@ export class GadorMcpServer {
 
       case "resources/read": {
         const uri = params.uri;
+        if (typeof uri === "string" && uri.startsWith("gador://changes/")) {
+          const data = this.#watches.read(watchPageId(uri));
+          return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(data) }] };
+        }
         if (uri === "gador://skill") {
           return {
             contents: [
@@ -539,6 +566,20 @@ export class GadorMcpServer {
   }
 
   serveStdio(input = process.stdin, output = process.stdout) {
+    // One pending invalidation per URI while the stdio consumer is slow.
+    const pending = new Set();
+    const flush = () => {
+      if (output.destroyed || output.writableEnded) return;
+      for (const uri of pending) {
+        if (output.writableNeedDrain) return;
+        pending.delete(uri);
+        try { this.#watches.read(watchPageId(uri)); } catch { continue; }
+        output.write(JSON.stringify({ jsonrpc: "2.0",
+          method: "notifications/resources/updated", params: { uri } }) + "\n");
+      }
+    };
+    output.on("drain", flush);
+    this.#sendUpdate = uri => { pending.add(uri); flush(); };
     const MAX_MCP_FRAME_BYTES = 1024 * 1024; // 1 MiB hard cap per JSON-RPC stdio line
     let chunks = [];
     let bufferedBytes = 0;
@@ -615,6 +656,9 @@ export class GadorMcpServer {
     const emitClose = () => {
       if (closed) return;
       closed = true;
+      output.off("drain", flush);
+      this.#sendUpdate = null;
+      this.#watches.clear();
       input.off("data", onData);
       input.off("end", onEnd);
       input.off("close", emitClose);

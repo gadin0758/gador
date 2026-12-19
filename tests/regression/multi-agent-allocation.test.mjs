@@ -104,6 +104,8 @@ test("Multi-Agent Waiting Room, Exclusive Lease Anti-Probe, Persistent Pool, Cro
     fromHost: true,
   });
 
+  await assert.rejects(agentA.call("page.snapshot", { pageId: pg.pageId, requireAssigned: true }),
+    { code: "ERR_HOST_ASSIGNMENT_REQUIRED" });
   const assigned = await host.assignPage({
     fromHost: true,
     pageId: pg.pageId,
@@ -198,4 +200,71 @@ test("Multi-Agent Waiting Room, Exclusive Lease Anti-Probe, Persistent Pool, Cro
   assert.equal(mcpClaimPayload.assigned, true);
   assert.equal(mcpClaimPayload.page.pageId, pg.pageId);
   assert.equal(mcpClaimPayload.page.assignedAgentName, "OpenCode-MCP");
+});
+
+test("Page feedback is delivered to the owning connection only, even for identical names", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gador-feedback-"));
+  const socketPath = process.env.AGENT_KERNEL_SOCKET || path.join(dir, "ctl.sock");
+  const daemon = process.env.AGENT_KERNEL_SOCKET ? null : await startCppDaemon(socketPath);
+  const clients = Array.from({ length: 4 }, () => new AgentKernelClient({ socketPath }));
+  const [host, a, b, newcomer] = clients;
+  const events = clients.map(client => {
+    const list = [];
+    client.on("event", event => list.push(event));
+    return list;
+  });
+  let spaceId;
+  t.after(async () => {
+    if (spaceId) await host.closeSpace(spaceId).catch(() => {});
+    await Promise.all(clients.map(client => client.close()));
+    await daemon?.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await Promise.all([host.connect(), a.connect(), b.connect()]);
+  const alice = await a.registerAgent({ agentName: "Codex" });
+  const bob = await b.registerAgent({ agentName: "Codex" });
+  assert.notEqual(alice.agentId, bob.agentId);
+  ({ spaceId } = await host.createSpace({ authMode: "private" }));
+  const { pageId } = await a.openPage({ spaceId, url: "about:blank" });
+  const seen = (i, name) => events[i].some(e => e.params?.pageId === pageId && (!name || e.event === name));
+  const settle = () => new Promise(resolve => setTimeout(resolve, 60));
+  const until = async predicate => {
+    for (let i = 0; i < 60 && !predicate(); ++i) await settle();
+    assert.ok(predicate(), "Expected the owner to receive its event");
+    await settle();
+  };
+  await until(() => seen(1, "page.created"));
+  assert.ok(seen(1, "page.created"));
+  assert.equal(seen(2), false, "same-name peer received a private page event");
+  assert.equal(seen(0), false, "unregistered connection received a private page event");
+  if (process.env.AGENT_KERNEL_SOCKET) {
+    await a.sendCdp(pageId, "Page.enable", {});
+    await a.sendCdp(pageId, "Runtime.evaluate", {
+      expression: "document.title='private'; setTimeout(()=>prompt('private','secret'), 40)",
+    });
+    await until(() => seen(1, "dialog.opened"));
+    await newcomer.connect();
+    await newcomer.capabilities();
+    await settle();
+    assert.ok(seen(1, "page.changed"));
+    assert.ok(seen(1, "cdp.event"));
+    assert.ok(seen(1, "dialog.opened"));
+    assert.equal(seen(3), false, "reconnect replay exposed a leased dialog");
+    assert.equal(seen(2), false);
+    await a.handleDialog(pageId, false);
+  }
+  await host.assignPage({ pageId, agentId: bob.agentId, fromHost: true });
+  await until(() => seen(1, "agent.leaseReleased") && seen(2, "agent.updated"));
+  assert.ok(seen(1, "agent.leaseReleased"));
+  assert.ok(seen(2, "agent.updated"));
+  events.forEach(list => list.splice(0));
+  if (process.env.AGENT_KERNEL_SOCKET) {
+    await b.sendCdp(pageId, "Runtime.evaluate", { expression: "document.title='second'" });
+    await until(() => seen(2, "page.changed"));
+    assert.equal(seen(1), false, "previous owner received changes after transfer");
+  }
+  await b.closePage(pageId);
+  await until(() => seen(2, "page.closed"));
+  assert.ok(seen(2, "page.closed"));
+  for (const i of [0, 1, 3]) assert.equal(seen(i), false);
 });

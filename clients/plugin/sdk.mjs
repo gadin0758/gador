@@ -1,3 +1,4 @@
+import { resolveDefaultSocketPath } from "../protocol/daemon-promote.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,13 +15,7 @@ const DEFAULT_SKILL_PATH = path.join(REPO_ROOT, "clients/skills/gador/SKILL.md")
 const DEFAULT_PLUGINS_DIR = path.join(REPO_ROOT, "clients/site-plugins");
 
 export function resolveDefaultGadorSocket() {
-  if (process.env.AGENT_KERNEL_SOCKET) {
-    return process.env.AGENT_KERNEL_SOCKET;
-  }
-  if (process.env.XDG_RUNTIME_DIR) {
-    return path.join(process.env.XDG_RUNTIME_DIR, "gador", "ctl.sock");
-  }
-  return "/tmp/gador/ctl.sock";
+  return resolveDefaultSocketPath();
 }
 
 /**

@@ -173,6 +173,7 @@ async function startFixtureServers() {
             <input id="inner-input" type="text" value="old-value" placeholder="Frame Input" />
             <input id="inner-pass" type="password" value="s3cr3t!" aria-label="Secret Pin" />
             <button id="inner-submit" type="button">Submit Frame</button>
+            <input id="unlabelled" value="private-draft" />
             <script>
               window.__submitClicks = 0;
               window.__inputEvents = 0;
@@ -249,6 +250,7 @@ async function launchChromiumCdp(chromiumBin, targetUrl) {
     [
       "--headless=new",
       "--remote-debugging-port=0",
+      "--disable-agent-ipc", // Standalone fixture must not replace the shared regression socket.
       "--no-sandbox",
       "--disable-gpu",
       "--disable-dev-shm-usage",
@@ -549,6 +551,8 @@ test("G1–G5: real Chromium E2E for UEditor, designMode, Quill, plaintext-only,
   assert.ok(passEl, "Expected password input inside same-origin iframe");
   assert.equal(passEl.sensitive, true);
   assert.equal(passEl.text, "Secret Pin");
+  assert.equal(bySelector.get("#form-frame >>> #unlabelled").text, "",
+    "a field value must not be used as its label");
   assert.equal(passEl.text.includes("s3cr3t!"), false, "Password value must never leak");
 
   // G3: browser_type across all rich-text & iframe form editors using snapshot selectors directly.
@@ -663,3 +667,93 @@ test("G1–G5: real Chromium E2E for UEditor, designMode, Quill, plaintext-only,
     }
   );
 });
+
+test("browser_snapshot propagates access denials and never evaluates on restricted pages", async () => {
+  const tool = getTool("browser_snapshot");
+  for (const policy of ["read_only", "confirm", undefined]) {
+    for (const textExcerpt of ["", "Heading"]) {
+      const builtin = { builtinReadOnly: true, title: "Only", url: "https://example.org/", elements: [], textExcerpt };
+      const client = {
+        async call(method) {
+          if (method === "page.snapshot") return builtin;
+          assert.equal(method, "egress.get_policy");
+          if (!policy) throw new Error("unavailable policy");
+          return { writePolicy: policy };
+        },
+        async sendCdp() { assert.fail("restricted snapshot must not run CDP"); },
+      };
+      assert.deepEqual(await tool.invoke(client, { pageId: "restricted" }), builtin);
+    }
+  }
+  for (const code of ["ERR_HUMAN_IN_CONTROL", "ERR_PAGE_LOCKED_BY_OTHER_AGENT", "ERR_TARGET_OUT_OF_SCOPE"]) {
+    const client = {
+      async call() { throw Object.assign(new Error("denied"), { code }); },
+      async sendCdp() { assert.fail("a rejected snapshot cannot fall through to CDP"); },
+    };
+    await assert.rejects(tool.invoke(client, { pageId: "blocked" }), { code });
+  }
+});
+
+if (process.env.AGENT_KERNEL_SOCKET) {
+  async function livePage(t) {
+    const client = new AgentKernelClient({ socketPath: process.env.AGENT_KERNEL_SOCKET });
+    await client.connect();
+    let spaceId;
+    t.after(async () => {
+      try { if (spaceId) await client.closeSpace(spaceId); }
+      finally { await client.close(); }
+    });
+    await client.capabilities();
+    ({ spaceId } = await client.createSpace({ name: "snapshot-qa", authMode: "private" }));
+    return { client, spaceId, invoke: (name, args) => getTool(name).invoke(client, args) };
+  }
+
+  test("MCP first snapshot waits for slow local documents without resending navigation", async (t) => {
+    const loads = [];
+    const server = http.createServer((req, res) => {
+      if (req.url === "/favicon.ico") return res.writeHead(204).end();
+      loads.push(req.url);
+      setTimeout(() => {
+        res.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
+        res.end("<title>Loaded " + req.url + "</title><button>Ready</button>");
+      }, 650);
+    });
+    const port = await listenServer(server, "127.0.0.1");
+    t.after(() => closeServer(server));
+    const { spaceId, invoke } = await livePage(t);
+    let pageId;
+    for (const [route, method] of [["/new", "browser_navigate"], ["/next", "browser_navigate"], ["/open", "page_open"]]) {
+      const target = "http://127.0.0.1:" + port + route;
+      const opened = await invoke(method, { spaceId, url: target, ...(route === "/next" ? { pageId } : {}) });
+      pageId = opened.pageId;
+      const snap = await invoke("browser_snapshot", { pageId });
+      assert.equal(snap.title, "Loaded " + route);
+      assert.equal(snap.elements[0].text, "Ready");
+    }
+    assert.deepEqual(loads, ["/new", "/next", "/open"]);
+  });
+
+  test("MCP with a real built-in snapshot includes same-origin forms and nested editors, not foreign or secret values", async (t) => {
+    const fixture = await startFixtureServers();
+    t.after(() => fixture.stop());
+    const { client, spaceId, invoke } = await livePage(t);
+    const { pageId } = await invoke("page_open", { spaceId, url: fixture.url });
+    assert.ok((await invoke("browser_wait_for", { pageId, selector: "#form-frame" })).matched);
+    const actual = await invoke("browser_snapshot", { pageId });
+    const controls = new Map(actual.elements.map(el => [el.selector, el]));
+    assert.ok(controls.has("#form-frame >>> #inner-input"));
+    assert.ok(controls.has("#form-frame >>> #inner-submit"));
+    assert.equal(controls.get("#outer-frame >>> #inner-frame >>> body")?.editable, true);
+    assert.equal(controls.get("#form-frame >>> #inner-pass")?.sensitive, true);
+    assert.ok(controls.has("#form-frame >>> #unlabelled"));
+    assert.doesNotMatch(JSON.stringify(actual), /s3cr3t!|cross-origin-secret|xorigin-btn|Cross Button|private-draft/);
+    const limited = await invoke("browser_snapshot", { pageId, maxElements: 10 });
+    assert.ok(limited.elements.length <= 10);
+    for (const writePolicy of ["read_only", "confirm"]) {
+      await client.setEgressPolicy({ spaceId, writePolicy });
+      const restricted = await invoke("browser_snapshot", { pageId });
+      assert.equal(restricted.builtinReadOnly, true);
+      assert.ok(!restricted.elements.some(el => el.frame));
+    }
+  });
+}

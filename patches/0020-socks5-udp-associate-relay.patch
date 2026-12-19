@@ -173,7 +173,7 @@ diff --git a/net/socket/socks5_udp_socket.cc b/net/socket/socks5_udp_socket.cc
 new file mode 100644
 --- /dev/null
 +++ b/net/socket/socks5_udp_socket.cc
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,481 @@
 +// Copyright 2026 gador Authors.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -316,9 +316,10 @@ new file mode 100644
 +  }
 +  if (result == OK) {
 +    associated_ = true;
++    auto weak_this = weak_factory_.GetWeakPtr();
 +    StartControlMonitor();
-+    // Control monitor may have synchronously observed EOF/RST.
-+    if (association_error_ != OK) {
++    // Synchronous EOF can invoke callbacks that close or destroy this socket.
++    if (!weak_this || association_error_ != OK) {
 +      return;
 +    }
 +    FlushPending(OK);
@@ -370,7 +371,12 @@ new file mode 100644
 +  if (transport_) {
 +    transport_->Disconnect();
 +  }
++  // P2PSocketUdp::OnSend may destroy its socket on a non-transient error.
++  auto weak_this = weak_factory_.GetWeakPtr();
 +  FlushPending(association_error_);
++  if (!weak_this) {
++    return;
++  }
 +  CompletionOnceCallback recv_cb = std::move(recv_callback_);
 +  ResetRecvState();
 +  if (recv_cb) {
@@ -381,7 +387,11 @@ new file mode 100644
 +void SOCKS5UDPSocket::FlushPending(int result) {
 +  std::vector<PendingSend> pending = std::move(pending_);
 +  pending_.clear();
++  auto weak_this = weak_factory_.GetWeakPtr();
 +  for (PendingSend& p : pending) {
++    if (!weak_this) {
++      return;
++    }
 +    if (result != OK) {
 +      std::move(p.callback).Run(result);
 +      continue;
@@ -606,7 +616,6 @@ new file mode 100644
 +  control_read_buf_.reset();
 +  recv_callback_.Reset();
 +  ResetRecvState();
-+  FlushPending(ERR_ABORTED);
 +  if (control_) {
 +    control_->Disconnect();
 +  }
@@ -614,6 +623,8 @@ new file mode 100644
 +    transport_->Disconnect();
 +  }
 +  inner_->Close();
++  // Run user callbacks last: the first one may delete this object.
++  FlushPending(ERR_ABORTED);
 +}
 +int SOCKS5UDPSocket::GetPeerAddress(IPEndPoint* address) const {
 +  return inner_->GetPeerAddress(address);

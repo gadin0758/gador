@@ -127,6 +127,7 @@ struct PageInfo {
   std::optional<OpenDialog> open_dialog;
 
   // Multi-agent allocation, persistent-open grant, and same-site domain lock.
+  bool released = false;
   std::string assigned_agent_id;
   std::string assigned_agent_name;
   bool persistent_open = false;

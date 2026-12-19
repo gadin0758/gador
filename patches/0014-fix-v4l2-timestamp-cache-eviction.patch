@@ -1,0 +1,29 @@
+--- a/media/gpu/v4l2/v4l2_video_decoder_backend_stateless.cc
++++ b/media/gpu/v4l2/v4l2_video_decoder_backend_stateless.cc
+@@ -117,7 +117,11 @@
+     : V4L2VideoDecoderBackend(client, std::move(device)),
+       profile_(profile),
+       color_space_(color_space),
+-      bitstream_id_to_timestamp_(kTimestampCacheSize),
++      // Use NO_AUTO_EVICT so MemoryCoordinator pressure cannot shrink the
++      // reordering timestamp cache below active in-flight frames (e.g. down to
++      // 1 entry), which would cause OutputSurface() CHECK failure.
++      bitstream_id_to_timestamp_(
++          base::LRUCache<int32_t, base::TimeDelta>::NO_AUTO_EVICT),
+       task_runner_(task_runner),
+       cdm_context_(cdm_context) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+@@ -380,8 +384,12 @@
+   const int32_t bitstream_id =
+       bitstream_id_generator_.GenerateNextId().GetUnsafeValue();
+ 
+-  if (!buffer->end_of_stream())
++  if (!buffer->end_of_stream()) {
++    if (bitstream_id_to_timestamp_.size() >= kTimestampCacheSize) {
++      bitstream_id_to_timestamp_.ShrinkToSize(kTimestampCacheSize - 1);
++    }
+     bitstream_id_to_timestamp_.Put(bitstream_id, buffer->timestamp());
++  }
+ 
+   decode_request_queue_.push(
+       DecodeRequest(std::move(buffer), std::move(decode_cb), bitstream_id));

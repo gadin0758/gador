@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/callback_list.h"
 #include "base/files/file_path.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
@@ -42,6 +43,7 @@ namespace agent_kernel {
 class AgentOffscreenHost;
 class AgentViewWindow;
 class NativeTabLifecycleObserver;
+class PageFeedbackObserver;
 
 enum class TabAiState {
   kNone,
@@ -150,6 +152,8 @@ struct AgentPageRecord {
   // Non-owning pointer when hosted directly as a native Browser tab.
   raw_ptr<content::WebContents> native_tab_wc = nullptr;
   std::unique_ptr<NativeTabLifecycleObserver> native_tab_observer;
+  std::unique_ptr<PageFeedbackObserver> feedback;
+  bool released = false;
   bool owned_native_tab = false;
   gfx::Size viewport{1280, 800};
   bool view_attached = false;
@@ -275,7 +279,8 @@ struct KernelOpResult {
 class AgentSpaceManager : public KeyedService {
  public:
   using EventCallback = std::function<void(const std::string& event_name,
-                                           const std::string& params_json)>;
+                                           const std::string& params_json,
+                                           std::optional<uint64_t> recipient)>;
   using PageDetachHook = std::function<void(const std::string& page_id)>;
   // Returns true while |page_id| still has in-flight work that must not be
   // interrupted (e.g. an unfinished CDP call); such a page is never discarded.
@@ -288,8 +293,12 @@ class AgentSpaceManager : public KeyedService {
 
   // KeyedService:
   void Shutdown() override;
+  bool is_terminating() const { return terminating_; }
 
   void SetEventCallback(EventCallback callback);
+  // nullopt drops stale events. 0 is only for never-leased legacy pages.
+  std::optional<uint64_t> PageRecipient(const std::string& page_id) const;
+  void NotifyPageChange(const std::string& page_id, const char* kind);
   void SetPageDetachHook(PageDetachHook hook);
   void SetPageBusyQueryHook(PageBusyQueryHook hook);
 
@@ -617,7 +626,8 @@ class AgentSpaceManager : public KeyedService {
   bool IsUrlPersistentlyGranted(const std::string& url) const;
   PageSnapshot BuildPageSnapshot(const AgentPageRecord& page) const;
   void EmitEvent(const std::string& event_name,
-                 const std::string& params_json) const;
+                 const std::string& params_json,
+                 std::optional<uint64_t> recipient = std::nullopt) const;
 
   // 统一视图挂载/卸载收口：所有卸载路径均经由 UnmountPageView。
   bool MountPageView(AgentPageRecord* page);
@@ -702,6 +712,8 @@ class AgentSpaceManager : public KeyedService {
   PageBusyQueryHook page_busy_query_hook_;
   uint64_t next_agent_seq_ = 1;
   uint64_t next_nav_req_seq_ = 1;
+  bool terminating_ = false;
+  base::CallbackListSubscription terminating_subscription_;
   std::unique_ptr<ScopedKeepAlive> keep_alive_;
   std::unique_ptr<ScopedProfileKeepAlive> profile_keep_alive_;
   EventCallback event_callback_;

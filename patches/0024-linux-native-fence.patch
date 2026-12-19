@@ -1,0 +1,62 @@
+--- a/gpu/command_buffer/service/shared_image/gl_ozone_image_representation.cc
++++ b/gpu/command_buffer/service/shared_image/gl_ozone_image_representation.cc
+@@ -15,7 +15,36 @@
+ #include "gpu/command_buffer/service/texture_manager.h"
+ #include "ui/gl/gl_fence.h"
+ 
++#include "build/build_config.h"
++#if BUILDFLAG(IS_LINUX)
++#include <poll.h>
++#include "base/logging.h"
++#include "base/time/time.h"
++#include "ui/gfx/gpu_fence.h"
++#endif
++
+ namespace gpu {
++#if BUILDFLAG(IS_LINUX)
++namespace {
++
++// EGL consumes the imported descriptor. If that import fails, wait at
++// most two 60 Hz frames on the retained sync_file. Readiness alone is not
++// proof of successful completion (e.g. a failed fence).
++bool CompletedNativeFence(const gfx::GpuFenceHandle& handle) {
++  if (handle.is_null()) {
++    return false;
++  }
++  pollfd fd{handle.Peek(), POLLIN, 0};
++  if (poll(&fd, 1, 33) != 1 || fd.revents != POLLIN) {
++    return false;
++  }
++  base::TimeTicks timestamp;
++  return gfx::GpuFence::GetStatusChangeTime(fd.fd, &timestamp) ==
++         gfx::GpuFence::kSignaled;
++}
++
++}  // namespace
++#endif
+ 
+ GLTexturePassthroughOzoneImageRepresentation::
+     GLTexturePassthroughOzoneImageRepresentation(
+@@ -66,11 +95,17 @@
+   // synchronize with GL.
+   if (gl::GLFence::IsGpuFenceSupported()) {
+     for (auto& fence : fences) {
+-      std::unique_ptr<gl::GLFence> gl_fence =
+-          gl::GLFence::CreateFromGpuFenceHandle(std::move(fence));
+-
+-      // Adding a CHECK instead of returning false since we can not gracefully
+-      // recover in these cases.
++#if BUILDFLAG(IS_LINUX)
++      auto gl_fence = gl::GLFence::CreateFromGpuFenceHandle(fence.Clone());
++      if (!gl_fence && CompletedNativeFence(fence)) {
++        LOG(WARNING) << "GL import failed; native fence completion confirmed";
++        continue;
++      }
++#else
++      auto gl_fence = gl::GLFence::CreateFromGpuFenceHandle(std::move(fence));
++#endif
++      // BeginAccess has already transferred ownership. Never use the
++      // image if synchronization is unknown, timed out or failed.
+       CHECK(gl_fence);
+       gl_fence->ServerWait();
+     }

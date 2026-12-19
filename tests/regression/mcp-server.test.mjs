@@ -61,6 +61,7 @@ function createMcpStdioHarness(socketPath, extraEnv = {}) {
     stderr += d.toString("utf8");
   });
 
+  const notifications = [];
   const pending = new Map();
   let nextId = 1;
   const rl = readline.createInterface({ input: proc.stdout });
@@ -68,6 +69,7 @@ function createMcpStdioHarness(socketPath, extraEnv = {}) {
     const trimmed = line.trim();
     if (!trimmed) return;
     const msg = JSON.parse(trimmed);
+    if (msg.method) notifications.push(msg);
     const entry = pending.get(msg.id);
     if (!entry) return;
     pending.delete(msg.id);
@@ -80,6 +82,7 @@ function createMcpStdioHarness(socketPath, extraEnv = {}) {
   });
 
   return {
+    notifications,
     request(method, params = {}) {
       const id = nextId++;
       return new Promise((resolve, reject) => {
@@ -384,4 +387,127 @@ test("MCP Server Lazy Boot Gate: bare initialize/tools/list MUST NOT spawn a hea
     false,
     "Bare MCP startup MUST NOT auto-spawn a headless daemon before a browser tool is called"
   );
+});
+
+test("MCP page subscriptions: owner-only stdio push, wait, unsubscribe and cleanup", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gador-watch-"));
+  const socketPath = process.env.AGENT_KERNEL_SOCKET || path.join(dir, "kernel.sock");
+  const daemon = process.env.AGENT_KERNEL_SOCKET ? null : await startCppDaemon(socketPath);
+  const a = createMcpStdioHarness(socketPath);
+  const b = createMcpStdioHarness(socketPath);
+  const call = async (mcp, name, args) => {
+    const res = await mcp.request("tools/call", { name, arguments: args });
+    assert.equal(res.isError, false, res.content[0].text);
+    return JSON.parse(res.content[0].text);
+  };
+  let spaceId, fixture;
+  t.after(async () => {
+    if (spaceId) await call(a, "space_close", { spaceId }).catch(() => {});
+    await Promise.all([a.close(), b.close()]);
+    await daemon?.stop();
+    fixture?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  for (const client of [a, b]) {
+    const init = await client.request("initialize", { clientInfo: { name: "Codex" } });
+    assert.equal(init.capabilities.resources.subscribe, true);
+    assert.ok((await client.request("resources/templates/list")).resourceTemplates
+      .some(tpl => tpl.uriTemplate === "gador://changes/{pageId}"));
+  }
+  const { createServer } = await import("node:http");
+  fixture = createServer((req, res) => {
+    res.setHeader("Content-Type", "text/html");
+    res.end("<title>test</title><body>one</body>");
+  });
+  await new Promise(resolve => fixture.listen(0, "127.0.0.1", resolve));
+  ({ spaceId } = await call(a, "space_create", { authMode: "private" }));
+  const url = "http://127.0.0.1:" + fixture.address().port + "/?private=SECRET";
+  const { pageId } = await call(a, "page_open", { spaceId, url });
+  const uri = "gador://changes/" + pageId;
+  const watch = (action, opts) => call(a, "browser_watch", { action, pageId, ...opts });
+  if (process.env.AGENT_KERNEL_SOCKET) {
+    const ready = await call(a, "browser_wait_for", { pageId, text: "one", timeoutMs: 3500 });
+    assert.ok(ready.matched, "fixture must have committed before starting the watch");
+  }
+  await assert.rejects(b.request("resources/subscribe", { uri }));
+  await assert.rejects(a.request("resources/subscribe", { uri: uri + "?other" }));
+  await a.request("resources/subscribe", { uri });
+  await a.request("resources/subscribe", { uri });
+  await a.request("resources/unsubscribe", { uri });
+  await assert.rejects(a.request("resources/read", { uri }));
+  await a.request("resources/subscribe", { uri });
+  let { seq } = await watch("start");
+  const quiet = await watch("wait", { after: seq, timeoutMs: 100 });
+  assert.ok(quiet.timedOut);
+  if (process.env.AGENT_KERNEL_SOCKET) {
+    await call(a, "cdp_send", { pageId, cdpMethod: "Runtime.evaluate",
+      cdpParams: { expression: "document.body.textContent='SECRET changed'" } });
+    const delta = await watch("wait", { after: seq, timeoutMs: 3000 });
+    assert.ok(delta.events.some(e => e.kind === "content"), JSON.stringify(delta));
+    seq = delta.seq;
+  }
+  const waiting = watch("wait", { after: seq, timeoutMs: 2500 });
+  await call(a, "page_close", { pageId });
+  const result = await waiting;
+  assert.equal(result.events.at(-1).kind, "page.closed");
+  assert.equal(result.active, false);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const read = await a.request("resources/read", { uri });
+  assert.equal(JSON.parse(read.contents[0].text).events.at(-1).kind, "page.closed");
+  assert.equal(a.notifications.at(-1).method, "notifications/resources/updated");
+  assert.deepEqual(a.notifications.at(-1).params, { uri });
+  assert.deepEqual(b.notifications, []);
+  assert.ok(!JSON.stringify([a.notifications, read, result]).includes("SECRET"));
+  await a.request("resources/unsubscribe", { uri });
+  await watch("stop");
+  await assert.rejects(a.request("resources/read", { uri }));
+});
+
+test("Watch history stays bounded and stops on takeover, release and disconnect", async t => {
+  const { EventEmitter } = await import("node:events");
+  const { PageWatches } = await import("../../clients/mcp-server/page-watch.mjs");
+  const client = new EventEmitter();
+  const url = "https://news.test/post?secret=PRIVATE";
+  const page = { pageId: "pg_6", assignedAgentId: "a", spaceId: "s", url };
+  client.listPages = async () => ({ pages: [page] });
+  client.capabilities = async () => ({ features: ["owner-only-page-events"] });
+  client.call = async (method, args) => {
+    assert.equal(method, "page.snapshot");
+    assert.equal(args.requireAssigned, true);
+    return { builtinReadOnly: true, textExcerpt: "PRIVATE", elements: [], url };
+  };
+  const updates = [];
+  const watches = new PageWatches(client, () => "a", uri => updates.push(uri));
+  t.after(() => watches.clear());
+  const pageId = page.pageId;
+  const send = (event, params) => client.emit("event", { event, params });
+  await watches.start(pageId, true);
+  send("page.changed", { pageId: "pg_7", kind: "loaded" });
+  send("cdp.event", { pageId, payload: "PRIVATE" });
+  assert.equal(watches.read(pageId).seq, 0);
+  for (let i = 0; i < 35; i++) send("page.changed", { pageId, kind: "title" });
+  const log = watches.read(pageId);
+  assert.equal(log.seq, 35);
+  assert.equal(log.events.length, 32);
+  assert.ok(log.missed);
+  await new Promise(r => setTimeout(r, 100));
+  assert.deepEqual(updates, ["gador://changes/pg_6"]);
+  send("takeover.changed", { spaceId: "s", controlState: "USER_ACTIVE" });
+  assert.equal(watches.read(pageId).active, false);
+  watches.unsubscribe(pageId);
+  await watches.start(pageId);
+  const pending = watches.call({ pageId, action: "wait", after: 0 });
+  send("agent.leaseReleased", { pageId });
+  assert.equal((await pending).events[0].kind, "agent.leaseReleased");
+  page.assignedAgentId = "b";
+  await assert.rejects(watches.start(pageId));
+  page.assignedAgentId = "a";
+  page.url = "https://news.test/login";
+  await assert.rejects(watches.start(pageId));
+  page.url = url;
+  await watches.start(pageId);
+  const disconnected = watches.call({ pageId, action: "wait", after: 0 });
+  client.emit("close");
+  assert.equal((await disconnected).events[0].kind, "disconnected");
+  await assert.rejects(watches.call({ pageId, action: "wait", after: 0 }));
 });

@@ -847,6 +847,7 @@ OpStatus KernelState::CapturePopupPage(const std::string& source_page_id,
   child.view_attached = false;
   child.mount_count = 0;
   child.in_personal_tab_strip = false;
+  child.released = pit->second.released;
   child.assigned_agent_id = pit->second.assigned_agent_id;
   child.assigned_agent_name = pit->second.assigned_agent_name;
   std::string child_dom = ExtractRegistrableDomain(ExtractUrlHost(child.url));
@@ -1227,7 +1228,7 @@ AgentSession KernelState::RegisterAgent(const std::string& agent_name,
   }
 
   std::string agent_id = preferred_agent_id;
-  if (agent_id.empty() || agents_.contains(agent_id)) {
+  while (agent_id.empty() || agents_.contains(agent_id)) {
     agent_id = "ag_" + std::to_string(next_agent_seq_++);
   }
 
@@ -1270,6 +1271,7 @@ OpStatus KernelState::UnregisterAgent(const std::string& agent_id,
   }
   for (auto& [pid, page] : pages_) {
     if (page.assigned_agent_id == agent_id) {
+      page.released = true;
       page.assigned_agent_id.clear();
       page.assigned_agent_name.clear();
       if (released_pages) {
@@ -1420,6 +1422,7 @@ OpStatus KernelState::ReleasePage(const std::string& page_id,
     return OpStatus::Error("ERR_PAGE_LOCKED_BY_OTHER_AGENT",
                            "Cannot release a page leased by another AI agent");
   }
+  pit->second.released = true;
   pit->second.assigned_agent_id.clear();
   pit->second.assigned_agent_name.clear();
   if (is_host && keep_persistent.has_value()) {

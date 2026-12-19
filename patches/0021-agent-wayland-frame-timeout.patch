@@ -1,0 +1,96 @@
+--- a/ui/ozone/platform/wayland/host/wayland_frame_manager.cc
++++ b/ui/ozone/platform/wayland/host/wayland_frame_manager.cc
+@@ -11,6 +11,7 @@
+ #include <ranges>
+ #include <variant>
+ 
++#include "base/command_line.h"
+ #include "base/containers/fixed_flat_set.h"
+ #include "base/feature_list.h"
+ #include "base/logging.h"
+@@ -45,6 +46,10 @@
+ // that it warrants ignoring frame callbacks during tab capture.
+ constexpr int kFrameCallbackTimeoutMs = 50;
+ 
++bool IsGadorAgentDaemon() {
++  return base::CommandLine::ForCurrentProcess()->HasSwitch("agent-daemon");
++}
++
+ constexpr base::TimeDelta kPresentationFlushTimerDuration =
+     base::Milliseconds(160);
+ constexpr base::TimeDelta kPresentationFlushTimerStopThreshold =
+@@ -611,14 +616,26 @@
+   TRACE_EVENT("wayland", "HandleFrameCallback", "cb_owner_frame_id",
+               submitted_frames_.back()->frame_id);
+   submitted_frames_.back()->wl_frame_callback.reset();
++  frame_callback_timer_.Stop();
++  const auto time = base::TimeTicks::Now();
++  // Occluded surfaces may still receive a single callback every second.
++  // Wait for a second timely callback before returning to compositor pacing.
++  if (frame_callback_freeze_detected_ && video_capture_count_ == 0 &&
++      IsGadorAgentDaemon() &&
++      (agent_recovery_time_.is_null() ||
++       time - agent_recovery_time_ >
++           base::Milliseconds(kFrameCallbackTimeoutMs))) {
++    agent_recovery_time_ = time;
++    MaybeProcessPendingFrame();
++    return;
++  }
++  agent_recovery_time_ = base::TimeTicks();
+   DVLOG_IF(1, frame_callback_freeze_detected_)
+       << "surface=" << window_->root_surface()->get_surface_id()
+       << " recovered from frame callback freeze";
+-  frame_callback_timer_.Stop();
+   frame_callback_freeze_detected_ = false;
+   EvaluateShouldSkipFrameCallbacks();
+ 
+-  auto time = base::TimeTicks::Now();
+   if (begin_frame_source_) {
+     begin_frame_source_->OnFrameCallback(time);
+   }
+@@ -1158,8 +1175,12 @@
+   // [2] https://gitlab.gnome.org/GNOME/mutter/-/issues/3663.
+   // [3]
+   // https://gitlab.gnome.org/GNOME/mutter/-/merge_requests/3019/diffs#0d2bb2c9a5b108a9e8d01556d3f3bf5d3e4ecca2_115_117
++  // Mounted Gador agent views must keep rendering even when the compositor
++  // throttles an occluded surface. Use the capture fallback only after a
++  // timeout. HandleFrameCallback restores normal pacing on recovery.
+   should_skip_frame_callbacks_ =
+-      video_capture_count_ > 0 && frame_callback_freeze_detected_;
++      frame_callback_freeze_detected_ &&
++      (video_capture_count_ > 0 || IsGadorAgentDaemon());
+ 
+   if (!prev_skip_frame_callbacks && should_skip_frame_callbacks_) {
+     DVLOG(1) << "surface=" << window_->root_surface()->get_surface_id()
+@@ -1182,6 +1203,7 @@
+   // Clear the previous fatal error message as it might have been set during
+   // a playback.
+   fatal_error_message_.clear();
++  agent_recovery_time_ = base::TimeTicks();
+ 
+   for (auto& frame : submitted_frames_) {
+     for (auto& submitted : frame->submitted_buffers)
+--- a/ui/ozone/platform/wayland/host/wayland_frame_manager.h
++++ b/ui/ozone/platform/wayland/host/wayland_frame_manager.h
+@@ -14,6 +14,7 @@
+ #include "base/files/scoped_file.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "ui/gfx/frame_data.h"
+ #include "ui/gfx/gpu_fence_handle.h"
+@@ -286,9 +287,12 @@
+   // |should_skip_frame_callbacks_| below.
+   bool frame_callback_freeze_detected_ = false;
+ 
++  // First callback seen while probing recovery in a Gador daemon window.
++  base::TimeTicks agent_recovery_time_;
++
+   // Indicates if fallback rendering should be used by not relying on frame
+   // callbacks to drive playback when |frame_callback_freeze_detected_| is true
+-  // and |video_capture_count_| is more than 0. The frame callbacks are still
++  // during capture or in a Gador daemon. The frame callbacks are still
+   // set to be able to get notified once the compositor starts sending frame
+   // callbacks again so that they can be used for playback again.
+   bool should_skip_frame_callbacks_ = false;

@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -43,13 +44,19 @@ class UdsPosixServer {
 
   bool Start(std::string* out_error = nullptr);
   void Stop();
+  // Target 0 is reserved for legacy, never-registered clients. Real
+  // connection ids are monotonic and never derived from a name or PID.
+  void MarkAgent(uint64_t connection_id);
+  void SendEventTo(uint64_t connection_id, const std::string& event_json);
   void Broadcast(const std::string& event_json);
 
   const std::string& socket_path() const { return socket_path_; }
 
  private:
   struct ClientChannel {
-    explicit ClientChannel(int socket_fd);
+    ClientChannel(int socket_fd, uint64_t id);
+    const uint64_t connection_id;
+    bool agent = false;  // guarded by clients_mu_, latched until disconnect
     ~ClientChannel();
 
     int fd = -1;
@@ -77,6 +84,7 @@ class UdsPosixServer {
   static constexpr size_t kMaxEventQueueFrames = 4096;
   static constexpr size_t kMaxEventQueueBytes = 16 * 1024 * 1024;
 
+  void QueueEvent(std::optional<uint64_t> recipient, const std::string& json);
   void AcceptLoop();
   void WriterLoop();
   void WakeWriter();

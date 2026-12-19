@@ -1086,7 +1086,7 @@ test("Comprehensive Settings, Personalization, Space Separation, VPN Archive/Bac
         viewport: { width: 1280, height: 800 },
       });
       try {
-        await client.openPage({ spaceId: sp.spaceId, url: "data:text/html,<h1>AI Active Page</h1>" });
+        await client.openPage({ spaceId: sp.spaceId, url: "about:blank" });
         const uiPg = await client.openPage({ spaceId: sp.spaceId, url: ui.url });
         await new Promise((r) => setTimeout(r, 900));
 
@@ -1143,6 +1143,24 @@ test("Comprehensive Settings, Personalization, Space Separation, VPN Archive/Bac
           document.querySelector('[data-set-frost="off"]').click();
           await sleep(220);
 
+          // These controls are runBusy actions. Sample state only after the
+          // actual request and render complete, including on a busy test host.
+          const clickAndWait = async id => {
+            const button = document.getElementById(id);
+            if (button.disabled || button.hasAttribute("aria-busy")) {
+              throw new Error("Control unavailable before click: " + id);
+            }
+            button.click();
+            if (!button.hasAttribute("aria-busy")) {
+              throw new Error("Action did not start: " + id);
+            }
+            for (let i = 0; i < 100; i++) {
+              if (!button.hasAttribute("aria-busy")) return;
+              await sleep(40);
+            }
+            throw new Error("Action did not settle: " + id);
+          };
+
           // C. AI Running Space: FULL-BLEED 100% same viewport size as normal page (differentiated ONLY by optical aura + Stop AI!)
           document.getElementById("subnav-ai-space").click();
           await sleep(300);
@@ -1153,11 +1171,9 @@ test("Comprehensive Settings, Personalization, Space Separation, VPN Archive/Bac
             Math.abs(vpRect.height - window.innerHeight) <= 2;
           r.hasStopAiBtn = !document.getElementById("btn-stop-ai").disabled;
 
-          document.getElementById("btn-stop-ai").click();
-          await sleep(450);
+          await clickAndWait("btn-stop-ai");
           r.afterStopControl = document.getElementById("zen").dataset.control;
-          document.getElementById("btn-stop-ai").click();
-          await sleep(450);
+          await clickAndWait("btn-stop-ai");
           r.afterResumeControl = document.getElementById("zen").dataset.control;
 
           // Jump back from full-bleed AI Space to Settings/VPN via capsule Settings button
@@ -1169,12 +1185,11 @@ test("Comprehensive Settings, Personalization, Space Separation, VPN Archive/Bac
           await sleep(300);
           document.getElementById("vpn-profile-name").value = "UI Test VPN";
           document.getElementById("vpn-hub-endpoint").value = "socks5://127.0.0.1:10808";
-          document.getElementById("vpn-btn-save-profile").click();
-          await sleep(400);
+          await clickAndWait("vpn-btn-save-profile");
           r.vpnProfilesRendered = document.querySelectorAll("#vpn-profile-list .vpn-item").length;
           r.vpnBackupsRendered = document.querySelectorAll("#vpn-backup-list .vpn-item").length;
-          document.getElementById("vpn-btn-clear-backups").click();
-          await sleep(400);
+          r.clearDisabled = document.getElementById("vpn-btn-clear-backups").disabled;
+          await clickAndWait("vpn-btn-clear-backups");
           r.vpnBackupsAfterClear = document.querySelectorAll("#vpn-backup-list .vpn-item").length;
 
           return r;
@@ -1187,8 +1202,8 @@ test("Comprehensive Settings, Personalization, Space Separation, VPN Archive/Bac
         assert.equal(result.noUselessViewportCard, true);
         assert.equal(result.hasBookmarksAndInitAndAbout, true);
         assert.equal(result.incognitoNextToSettings, true);
-        assert.equal(result.lightBg, "rgb(236, 240, 250)");
-        assert.equal(result.darkBg, "rgb(6, 7, 11)");
+        assert.equal(result.lightBg, "rgb(245, 246, 250)");
+        assert.equal(result.darkBg, "rgb(15, 17, 23)");
         assert.equal(result.violetAccent, "violet");
         assert.equal(result.defaultFrostBackdrop, "none");
         assert.ok(result.richFrostBackdrop.includes("blur(42px)"));
@@ -1199,7 +1214,30 @@ test("Comprehensive Settings, Personalization, Space Separation, VPN Archive/Bac
         assert.equal(result.afterResumeControl, "AGENT_RUNNING");
         assert.ok(result.vpnProfilesRendered >= 1);
         assert.ok(result.vpnBackupsRendered >= 1);
-        assert.equal(result.vpnBackupsAfterClear, 0);
+        // Agent-originated DELETE must be blocked and handed to the user.
+        // Assert both the displayed list and the isolated store are intact.
+        assert.equal(result.clearDisabled, false);
+        assert.equal(result.vpnBackupsAfterClear, result.vpnBackupsRendered);
+        const current = (await client.listSpaces()).spaces.find(row => row.spaceId === sp.spaceId);
+        assert.equal(current?.controlState, "USER_ACTIVE");
+        const unchanged = await (await fetch(ui.url + "/api/vpn/store")).json();
+        assert.equal(unchanged.backups.length, result.vpnBackupsRendered);
+
+        // The host test harness owns this temporary store. After removal,
+        // re-open the panel and verify the actual empty state in the DOM.
+        assert.equal(process.env.GADOR_VPN_STORE_DIR, vpnStoreDir);
+        const cleared = await (await fetch(ui.url + "/api/vpn/backups", { method: "DELETE" })).json();
+        assert.equal(cleared.deletedCount, result.vpnBackupsRendered);
+        await client.releaseTakeover(sp.spaceId);
+        const countAfterHostClear = await evalJs(`(async () => {
+          document.querySelector('#settings-subnav [data-nav-view="vpn"]').click();
+          for (let i = 0; i < 40; i++) {
+            if (document.getElementById("vpn-btn-clear-backups").disabled) break;
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+          return document.querySelectorAll("#vpn-backup-list .vpn-item").length;
+        })()`);
+        assert.equal(countAfterHostClear, 0);
       } finally {
         await client.closeSpace(sp.spaceId);
         await client.close();

@@ -380,6 +380,7 @@ test("P0/P1 Kernel Contract Regression Suite (UDS 0600, Dual-Auth, 50x Hot-Mount
       "chrome://settings/passwords",
       "file:///etc/passwd",
       "view-source:chrome://settings/payments",
+      "data:text/html,<h1>Blocked executable document</h1>",
     ]) {
       await assert.rejects(
         () => client.openPage({ spaceId: space.spaceId, url: forbiddenUrl }),
@@ -391,7 +392,7 @@ test("P0/P1 Kernel Contract Regression Suite (UDS 0600, Dual-Auth, 50x Hot-Mount
     // 2. Sensitive CDP domains/methods & forbidden Page.navigate URLs are blocked
     const page = await client.openPage({
       spaceId: space.spaceId,
-      url: "data:text/html,<form><input id='pw' type='password' autocomplete='current-password'></form>",
+      url: `${fixtures.originA}/form-field`,
     });
     for (const [cdpMethod, cdpParams] of [
       ["Autofill.trigger", {}],

@@ -723,19 +723,54 @@ void RpcRouter::SeedPersonalCookie(const std::string& name,
   state_.SeedPersonalCookieMeta(meta);
 }
 
+std::optional<uint64_t> RpcRouter::PageRecipient(const std::string& pid) const {
+  auto page = state_.GetPage(pid);
+  if (!page) return std::nullopt;
+  if (page->assigned_agent_id.empty() && !page->released) return 0;
+  for (const auto& a : state_.ListAgents()) {
+    if (a.agent_id == page->assigned_agent_id && a.connection_id)
+      return a.connection_id;
+  }
+  return std::nullopt;
+}
+
 void RpcRouter::EmitEvent(const std::string& event_name,
-                          const std::string& params_json) {
-  if (!on_event_) return;
+                          const std::string& params_json,
+                          std::optional<uint64_t> target) {
+  if (!on_event_ && !deliver_) return;
   std::ostringstream oss;
   oss << "{\"event\":" << EscapeJson(event_name)
       << ",\"params\":" << params_json << "}";
-  on_event_(oss.str());
+  if (on_event_) on_event_(oss.str());
+  if (!deliver_) return;
+  JsonValue params;
+  if (!JsonParser(params_json).Parse(&params)) return;
+  if (target) {
+    deliver_(*target, oss.str());
+  } else if (const auto* pid = params.Get("pageId")) {
+    if (event_name == "agent.leaseReleased") return;
+    if (auto owner = PageRecipient(pid->AsString())) deliver_(*owner, oss.str());
+  } else if (const auto* aid = params.Get("agentId")) {
+    for (const auto& a : state_.ListAgents()) {
+      if (a.agent_id == aid->AsString() && a.connection_id)
+        deliver_(a.connection_id, oss.str());
+    }
+  } else if (event_name == "takeover.changed" && params.Get("spaceId")) {
+    std::set<uint64_t> targets{0};
+    for (const auto& p : state_.ListPages(params.Get("spaceId")->AsString())) {
+      if (auto id = PageRecipient(p.page_id)) targets.insert(*id);
+    }
+    for (auto id : targets) deliver_(id, oss.str());
+  } else if (event_name == "network.tunnelStateChanged") {
+    deliver_(0, oss.str());
+  }
 }
 
 std::vector<std::string> RpcRouter::BuildReconnectReplayEvents() const {
   std::lock_guard<std::mutex> lock(mu_);
   std::vector<std::string> out;
   for (const auto& [page_id, dialog] : state_.ListOpenDialogs()) {
+    if (PageRecipient(page_id) != 0) continue;
     std::ostringstream oss;
     oss << "{\"event\":\"dialog.opened\",\"params\":{"
         << "\"pageId\":" << EscapeJson(page_id)
@@ -753,8 +788,8 @@ OpStatus RpcRouter::NotifyPopupCaptured(const std::string& source_page_id,
                                         const std::string& target_url,
                                         PageInfo* out_page) {
   PageInfo child;
+  std::lock_guard<std::mutex> lock(mu_);
   {
-    std::lock_guard<std::mutex> lock(mu_);
     auto st = state_.CapturePopupPage(source_page_id, target_url, &child);
     if (!st.ok) return st;
   }
@@ -771,8 +806,8 @@ OpStatus RpcRouter::NotifyPopupCaptured(const std::string& source_page_id,
 
 OpStatus RpcRouter::NotifyDialogOpened(const std::string& page_id,
                                        OpenDialog dialog) {
+  std::lock_guard<std::mutex> lock(mu_);
   {
-    std::lock_guard<std::mutex> lock(mu_);
     auto st = state_.RecordDialogOpened(page_id, dialog);
     if (!st.ok) return st;
   }
@@ -819,8 +854,8 @@ bool RpcRouter::view_mount_available() const {
 OpStatus RpcRouter::NotifyViewWindowClosed(const std::string& page_id) {
   ControlState next = ControlState::kAgentRunning;
   std::string space_id;
+  std::lock_guard<std::mutex> lock(mu_);
   {
-    std::lock_guard<std::mutex> lock(mu_);
     auto st = state_.NotifyViewWindowClosed(page_id, &next, &space_id);
     if (!st.ok) return st;
   }
@@ -836,8 +871,8 @@ OpStatus RpcRouter::NotifyViewWindowClosed(const std::string& page_id) {
 void RpcRouter::OnClientDisconnected(uint64_t connection_id) {
   std::string agent_id;
   std::vector<std::string> released;
+  std::lock_guard<std::mutex> lock(mu_);
   {
-    std::lock_guard<std::mutex> lock(mu_);
     latched_agent_conns_.erase(connection_id);
     released = state_.OnConnectionDisconnected(connection_id, &agent_id);
   }
@@ -856,8 +891,8 @@ void RpcRouter::OnClientDisconnected(uint64_t connection_id) {
 
 void RpcRouter::SweepExpiredLeases() {
   std::vector<std::pair<std::string, std::string>> released;
+  std::lock_guard<std::mutex> lock(mu_);
   {
-    std::lock_guard<std::mutex> lock(mu_);
     released = state_.SweepExpiredAgents(NowMs(), true);
   }
   for (const auto& [aid, pid] : released) {
@@ -893,6 +928,7 @@ std::string RpcRouter::HandleClientRequestJson(
           ? *root.Get("params")
           : empty_obj;
 
+  std::optional<uint64_t> previous;
   std::string pending_event_name;
   std::string pending_event_params;
   // Additional events emitted after the primary pending event, in order.
@@ -948,7 +984,7 @@ std::string RpcRouter::HandleClientRequestJson(
           << "\"non-blocking-dialogs\","
           << "\"independent-vpn-tunnel\",\"ipv6-optimization\",\"webmcp-ready\","
           << "\"windowless-daemon\",\"credential-payment-guard\","
-          << "\"multi-agent-waiting-room\",\"exclusive-page-lease\","
+          << "\"multi-agent-waiting-room\",\"exclusive-page-lease\",\"owner-only-page-events\","
           << "\"persistent-ai-page-pool\",\"cross-domain-host-approval\","
           << "\"global-allowed-domains\",\"takeover-approve-pending-navigation\","
           << "\"egress-domain-audit-guard\",\"space-write-policy\","
@@ -981,6 +1017,7 @@ std::string RpcRouter::HandleClientRequestJson(
                                                   : 0);
       if (connection_id != 0) {
         latched_agent_conns_.insert(connection_id);
+        if (mark_agent_) mark_agent_(connection_id);
       }
       AgentSession sess = state_.RegisterAgent(name, client_type, connection_id,
                                                eff_pid, now_ms, ttl, pref_id);
@@ -1067,11 +1104,16 @@ std::string RpcRouter::HandleClientRequestJson(
         }
         auto extra_domains = ExtractStringArray(params.Get("allowedDomains"));
         PageInfo page;
+        const auto old = PageRecipient(pid);
         auto st = state_.AssignPage(pid, aid, persist, auto_c, extra_domains, &page);
         if (!st.ok) {
           reply = MakeErrorReply(id, st.error_code, st.message);
         } else {
           reply = MakeOkReply(id, SerializePage(page));
+          if (old && *old && old != PageRecipient(pid)) {
+            EmitEvent("agent.leaseReleased", "{\"pageId\":" + EscapeJson(pid) +
+                      ",\"reason\":\"reassigned\"}", old);
+          }
           pending_event_name = "agent.updated";
           pending_event_params =
               "{\"event\":\"page_assigned\",\"pageId\":" + EscapeJson(page.page_id) +
@@ -1085,6 +1127,7 @@ std::string RpcRouter::HandleClientRequestJson(
         keep_persist = kp->AsBool();
       }
       PageInfo page;
+      previous = PageRecipient(pid);
       auto st = state_.ReleasePage(pid, caller_agent_id, is_host, keep_persist, &page);
       if (!st.ok) {
         reply = MakeErrorReply(id, st.error_code, st.message);
@@ -1501,7 +1544,15 @@ std::string RpcRouter::HandleClientRequestJson(
     } else if (method == "space.close") {
       std::string sid =
           params.Get("spaceId") ? params.Get("spaceId")->AsString() : "";
+      std::map<std::string, uint64_t> recipients;
+      for (const auto& page : state_.ListPages(sid)) {
+        if (auto target = PageRecipient(page.page_id)) recipients.emplace(page.page_id, *target);
+      }
       auto st = state_.CloseSpace(sid, nullptr, now_ms);
+      if (st.ok) {
+        for (const auto& [pid, target] : recipients)
+          EmitEvent("page.closed", "{\"pageId\":" + EscapeJson(pid) + "}", target);
+      }
       if (!st.ok) {
         reply = MakeErrorReply(id, st.error_code, st.message);
       } else {
@@ -1548,10 +1599,13 @@ std::string RpcRouter::HandleClientRequestJson(
     } else if (method == "page.close") {
       std::string pid =
           params.Get("pageId") ? params.Get("pageId")->AsString() : "";
+      previous = PageRecipient(pid);
       auto st = state_.ClosePage(pid, caller_agent_id, is_host);
       if (!st.ok) {
         reply = MakeErrorReply(id, st.error_code, st.message);
       } else {
+        pending_event_name = "page.closed";
+        pending_event_params = "{\"pageId\":" + EscapeJson(pid) + "}";
         reply = MakeOkReply(id, "{\"closed\":true}");
       }
     } else if (method == "page.attachView") {
@@ -1983,6 +2037,10 @@ std::string RpcRouter::HandleClientRequestJson(
       auto st = state_.AuthorizeAgentPageAccess(pid, caller_agent_id, is_host);
       if (!st.ok) {
         reply = MakeErrorReply(id, st.error_code, st.message);
+      } else if (params.Get("requireAssigned") && params.Get("requireAssigned")->AsBool() &&
+                 (!connection_id || PageRecipient(pid) != connection_id)) {
+        reply = MakeErrorReply(id, "ERR_HOST_ASSIGNMENT_REQUIRED",
+                               "Snapshot requires an active page lease");
       } else {
         auto page = state_.GetPage(pid);
         reply = MakeOkReply(
@@ -2319,13 +2377,13 @@ std::string RpcRouter::HandleClientRequestJson(
       reply = MakeErrorReply(id, "ERR_METHOD_NOT_FOUND",
                              "Unknown method: " + method);
     }
-  }
-
-  if (!pending_event_name.empty()) {
-    EmitEvent(pending_event_name, pending_event_params);
-  }
-  for (const auto& [event_name, event_params] : extra_events) {
-    EmitEvent(event_name, event_params);
+    // Resolve delivery while the same lock still protects the lease.
+    if (!pending_event_name.empty()) {
+      EmitEvent(pending_event_name, pending_event_params, previous);
+    }
+    for (const auto& [event_name, event_params] : extra_events) {
+      EmitEvent(event_name, event_params);
+    }
   }
   return reply;
 }

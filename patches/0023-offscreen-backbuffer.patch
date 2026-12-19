@@ -1,0 +1,154 @@
+--- a/components/viz/service/display_embedder/skia_output_device_offscreen.cc
++++ b/components/viz/service/display_embedder/skia_output_device_offscreen.cc
+@@ -14,6 +14,7 @@
+ #include "gpu/command_buffer/service/service_utils.h"
+ #include "gpu/command_buffer/service/shared_image/shared_image_format_service_utils.h"
+ #include "gpu/command_buffer/service/skia_utils.h"
++#include "third_party/skia/include/core/SkCanvas.h"
+ #include "third_party/skia/include/core/SkSurface.h"
+ #include "third_party/skia/include/gpu/GpuTypes.h"
+ #include "third_party/skia/include/gpu/ganesh/SkSurfaceGanesh.h"
+@@ -79,7 +80,7 @@
+   sk_color_type_ = params.image_info.colorType();
+   sk_color_space_ = params.image_info.refColorSpace();
+   EnsureBackbuffer();
+-  return true;
++  return backend_texture_.isValid() || graphite_texture_.isValid();
+ }
+ 
+ void SkiaOutputDeviceOffscreen::Present(
+@@ -90,7 +91,14 @@
+   DCHECK(backend_texture_.isValid() || graphite_texture_.isValid());
+ 
+   StartSwapBuffers(std::move(feedback));
+-  FinishSwapBuffers(gfx::SwapCompletionResult(gfx::SwapResult::SWAP_ACK),
++  // A partial draw cannot restore the old contents of a discarded buffer.
++  // Ask Viz for full damage using its existing reallocation protocol.
++  const bool partial = recovered_buffer_ && update_rect &&
++                       *update_rect != gfx::Rect(size_);
++  recovered_buffer_ = false;
++  const auto result = partial ? gfx::SwapResult::SWAP_NAK_RECREATE_BUFFERS
++                              : gfx::SwapResult::SWAP_ACK;
++  FinishSwapBuffers(gfx::SwapCompletionResult(result),
+                     gfx::Size(size_.width(), size_.height()), std::move(frame));
+ }
+ 
+@@ -100,6 +108,10 @@
+     return;
+   }
+ 
++  // A queued ensure can follow a paint that restored the buffer first.
++  if (backend_texture_.isValid()) {
++    return;
++  }
+   CHECK(!backbuffer_estimated_size_);
+   if (auto* gr_context = context_state_->gr_context()) {
+     auto backend_format =
+@@ -118,7 +130,10 @@
+           size_.width(), size_.height(), backend_format, SkColors::kBlack,
+           skgpu::Mipmapped::kNo, GrRenderable::kYes);
+     }
+-    DCHECK(backend_texture_.isValid());
++    if (!backend_texture_.isValid()) {
++      LOG(ERROR) << "Offscreen backbuffer allocation failed";
++      return;
++    }
+ 
+     if (backend_texture_.backend() == GrBackendApi::kVulkan) {
+ #if BUILDFLAG(ENABLE_VULKAN)
+@@ -161,6 +176,7 @@
+ }
+ 
+ void SkiaOutputDeviceOffscreen::DiscardBackbuffer() {
++  recovered_buffer_ = false;
+   if (backend_texture_.isValid()) {
+     sk_surface_.reset();
+     DeleteGrBackendTexture(context_state_.get(), &backend_texture_);
+@@ -180,16 +196,57 @@
+ 
+ SkSurface* SkiaOutputDeviceOffscreen::BeginPaint(
+     std::vector<GrBackendSemaphore>* end_semaphores) {
+-  DCHECK(backend_texture_.isValid() || graphite_texture_.isValid());
++  // A late offscreen paint can arrive between discard and re-ensure. Only
++  // restore a previously shaped Ganesh surface on a healthy context. Let
++  // the caller handle genuine context loss and failed allocations.
++  const bool missing = !backend_texture_.isValid() && !graphite_texture_.isValid();
++  bool restored = missing;
++  if (missing) {
++    auto* gr = context_state_->gr_context();
++    if (size_.IsEmpty() || sk_color_type_ == kUnknown_SkColorType ||
++        backbuffer_estimated_size_ || !gr || context_state_->context_lost() ||
++        gr->abandoned()) {
++      return nullptr;
++    }
++    EnsureBackbuffer();
++    if (!backend_texture_.isValid()) {
++      return nullptr;
++    }
++    LOG(WARNING) << "Restored discarded offscreen backbuffer before paint";
++  }
+   if (!sk_surface_) {
+     SkSurfaceProps surface_props;
+     if (auto* gr_context = context_state_->gr_context()) {
+-      sk_surface_ = SkSurfaces::WrapBackendTexture(
+-          gr_context, backend_texture_,
+-          capabilities_.output_surface_origin == gfx::SurfaceOrigin::kTopLeft
+-              ? kTopLeft_GrSurfaceOrigin
+-              : kBottomLeft_GrSurfaceOrigin,
+-          /*sampleCnt=*/1, sk_color_type_, sk_color_space_, &surface_props);
++      const auto wrap = [&](GrDirectContext* context) {
++        return SkSurfaces::WrapBackendTexture(
++            context, backend_texture_,
++            capabilities_.output_surface_origin == gfx::SurfaceOrigin::kTopLeft
++                ? kTopLeft_GrSurfaceOrigin
++                : kBottomLeft_GrSurfaceOrigin,
++            /*sampleCnt=*/1, sk_color_type_, sk_color_space_, &surface_props);
++      };
++      sk_surface_ = wrap(gr_context);
++      // A live GL texture may still fail the first framebuffer completeness
++      // check. Rebind and rebuild once, only on the offscreen GL path.
++      // Do not retry a reset context or reuse a partially initialized image.
++      if (!sk_surface_ && !missing && context_state_->GrContextIsGL() &&
++          !context_state_->context_lost() && !gr_context->abandoned()) {
++        context_state_->ReleaseCurrent(nullptr);
++        if (!context_state_->MakeCurrent(nullptr, /*needs_gl=*/true)) {
++          return nullptr;
++        }
++        context_state_->PessimisticallyResetGrContext();
++        DiscardBackbuffer();
++        EnsureBackbuffer();
++        if (!backend_texture_.isValid()) {
++          return nullptr;
++        }
++        sk_surface_ = wrap(context_state_->gr_context());
++        if (sk_surface_) {
++          LOG(WARNING) << "Rebuilt incomplete offscreen GL framebuffer";
++          restored = true;
++        }
++      }
+     } else {
+       CHECK(context_state_->graphite_shared_context());
+       sk_surface_ = SkSurfaces::WrapBackendTexture(
+@@ -197,6 +254,12 @@
+           sk_color_type_, sk_color_space_, &surface_props);
+     }
+   }
++  if (restored && sk_surface_) {
++    // CopyOutput may read before Present requests the next full frame.
++    sk_surface_->getCanvas()->clear(has_alpha_ ? SK_ColorTRANSPARENT
++                                               : SK_ColorBLACK);
++    recovered_buffer_ = true;
++  }
+   return sk_surface_.get();
+ }
+ 
+--- a/components/viz/service/display_embedder/skia_output_device_offscreen.h
++++ b/components/viz/service/display_embedder/skia_output_device_offscreen.h
+@@ -49,6 +49,7 @@
+   GrBackendTexture backend_texture_;
+   skgpu::graphite::BackendTexture graphite_texture_;
+   bool supports_rgbx_ = true;
++  bool recovered_buffer_ = false;
+   gfx::Size size_;
+   SkColorType sk_color_type_ = kUnknown_SkColorType;
+   sk_sp<SkColorSpace> sk_color_space_;

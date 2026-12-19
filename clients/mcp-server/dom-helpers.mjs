@@ -345,7 +345,9 @@ function snapshotPage(opts) {
         t === "password" || /password|cc-|card|cvv|cvc/i.test(meta);
       const label = attr(el, "aria-label") || attr(el, "placeholder") || "";
       let text = "";
-      if (sensitive) {
+      // The value of a text field is user data, not a fallback label.
+      const buttonInput = tag === "input" && ["button", "reset", "submit"].includes(t);
+      if (sensitive || (isFormControl && !buttonInput)) {
         text = label.trim().slice(0, 100);
       } else {
         let raw = "";

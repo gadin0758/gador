@@ -60,7 +60,13 @@ npm run install:local
 
 ## 3. 启动方式与桌面操作
 
-### 3.1 命令行启动
+### 3.1 启动、关窗与退出
+
+- **关窗**会关闭该窗口及其标签。关掉最后一个普通窗口后，浏览器本体和独立的后台 AI 页面仍在运行。普通标签仍按浏览器原有规则关闭。
+- **重新打开**时，单击系统托盘的 Gador 图标或选择「打开 Gador」。已有普通窗口时会激活它，否则会打开一个窗口。再次使用应用列表里的 Gador 也能复用同一档案的图形进程。
+- **彻底退出**时，在托盘或浏览器菜单选择「退出 Gador」。完成可能出现的未保存内容或下载确认后，浏览器结束所有空间并关闭自动启动的设置服务。单独启动的 `gador-ui` 由启动它的人管理。
+- **没有托盘**时，用应用列表或 `gador --desktop` 打开窗口，从窗口菜单退出。`GADOR_BG_TRAY=0` 可以隐藏托盘图标。纯无头实例需要先按原有流程切换到图形环境。
+- **检查状态**可运行 `gador --status`。旧的 `--bg`、`--monitor` 参数保留为后台启动别名，附带 `--status` 时只查询。升级会清除原来的独立后台管理入口。
 
 ```bash
 # 1. 启动原生桌面浏览器（带窗口、光效扩展、本机设置桥与 AI 控制面）
@@ -97,20 +103,19 @@ gador --desktop --disable-wayland-ime     # 保持 Wayland 但禁用 text-input-
 - **账户与同步**：工具栏头像弹窗与 `Gador 设置 → 账户与同步` 实时识别当前已登录的 Google 账号列表，支持直接跳转管理或添加账号。
 - **四引擎默认搜索**：支持在 `Gador 设置 → 搜索引擎` 或新标签页一键切换 **Google / Bing / 百度 / DuckDuckGo**，地址栏 Omnibox 与新标签页同步生效。
 
-### 3.3 无窗口守护模式的扩展策略
+### 3.3 后台实例的扩展策略
 
-无窗口守护模式（`gador` 无参数、`--agent-daemon` 或 `--ozone-platform=headless`）只加载对 AI 有用的扩展：
+图形会话中后台启动的实例也能打开日常窗口，因此使用桌面的扩展配置。以下精简策略只在纯无头模式生效。
 
 - **保留**：已安装并启用的模块扩展（如 privacy-shield），以及 PDF 查看器等不带后台页的 Chromium 组件扩展。
 - **不加载**：profile 里安装的第三方扩展（翻译、用户脚本等），以及带后台页的 Chromium 组件扩展（Glic、Contextual Tasks、NTP 组件等）。
 - 登录态、Cookie、书签等 profile 数据不受影响；桌面模式（`gador --desktop`）行为不变。
-- 需要完整扩展环境时，用 `GADOR_DAEMON_FULL_EXTENSIONS=1 gador` 启动守护模式。
-- 显示策略 `GADOR_DAEMON_DISPLAY`（见 3.1）只决定守护进程跑在哪个 Ozone 平台，不影响本节的扩展策略。
+- 需要完整扩展环境时，用 `GADOR_DAEMON_DISPLAY=headless GADOR_DAEMON_FULL_EXTENSIONS=1 gador` 启动守护模式。
 - VPN 行为不变：只有 `~/.config/gador/vpn/profiles.json` 里带 `autoApply` 的档案才会自动应用。
 
-### 3.4 无窗口守护模式的内存档位
+### 3.4 纯无头模式的内存档位
 
-无窗口守护模式默认带一组内存瘦身开关（关闭后台网络、组件更新、同步、崩溃上报、默认应用，静音），用环境变量 `GADOR_DAEMON_MEMORY` 调整：
+纯无头模式默认带一组内存瘦身开关（关闭后台网络、组件更新、同步、崩溃上报、默认应用，静音），用环境变量 `GADOR_DAEMON_MEMORY` 调整：
 
 | 取值 | 效果 |
 |---|---|
@@ -118,7 +123,7 @@ gador --desktop --disable-wayland-ime     # 保持 Wayland 但禁用 text-input-
 | `aggressive` | 另加 `--enable-low-end-device-mode` 与 `--in-process-gpu`：更省内存，但重页面可能因 V8 堆上限 256 MB 加载失败，GPU 不再独立沙箱 |
 | `off` | 不加任何内存开关（保留崩溃转储等） |
 
-桌面模式不受影响；显示策略 `GADOR_DAEMON_DISPLAY`（见 3.1）与内存档位互不影响。
+Wayland 和 X11 下后台启动会保留音频和桌面功能。以守护模式启动时，打开窗口后仍沿用本次进程已有的表单隐私限制。
 
 ### 3.5 无窗口守护模式的隐私与表单精简
 
@@ -201,7 +206,7 @@ gador-ctl takeover release sp_1
 
 ## 6. 常见排障
 
-1. **升级或加入新模块后未看到变化**：请完全关闭所有旧的 `gador` 桌面窗口后再重新运行 `gador --desktop`（`install-local.sh` 会自动重启旧的 `gador-ui` 桥接进程，但已运行的 Chromium 进程需要重启以加载新挂载的模块扩展）。
+1. **升级或加入新模块后未看到变化**：请在托盘或浏览器菜单选择「退出 Gador」，再重新运行 `gador --desktop`（`install-local.sh` 会自动重启旧的 `gador-ui` 桥接进程，但已运行的 Chromium 进程需要重启以加载新挂载的模块扩展）。
 2. **修改某模块自定义设置返回 `ERR_MODULE_NOT_INSTALLED`**：说明对应模块尚未加入或当前处于停用状态；只有当对应模块安装并启用后，系统才会开放该模块的自定义设置权限。
 3. **无窗口守护模式报 Wayland 图形错误**：在纯无头 CI/SSH 环境下启动守护进程请加 `--ozone-platform=headless --no-sandbox --disable-gpu`。
 4. **Wayland（如 Niri / wlroots）下中文输入法无法上屏**：`v0.1.1+` 已内置 `text-input-v3` 死锁修复补丁并由启动器自动注入 `--ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3`；请确认已完全退出旧版进程后再重新启动 `gador --desktop`，并确保 Fcitx5 正在运行。

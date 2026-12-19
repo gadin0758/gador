@@ -17,13 +17,12 @@
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/values.h"
 #include "chrome/browser/chrome_browser_main_extra_parts.h"
-#include "components/keep_alive_registry/scoped_keep_alive.h"
 
 class Profile;
-class ScopedProfileKeepAlive;
 
 namespace agent_kernel {
 
@@ -33,6 +32,7 @@ class UdsPosixServer;
 
 class AgentCdpBridge;
 class AgentSpaceManager;
+class GadorBackground;
 class NetworkTunnelProvider;
 
 // Builds one JSON-RPC error reply frame (defined in agent_ipc_server.cc).
@@ -156,12 +156,13 @@ class ChromeBrowserMainExtraPartsAgentKernel
   std::unique_ptr<NetworkTunnelProvider> network_tunnel_provider_;
   std::unique_ptr<AgentCdpBridge> cdp_bridge_;
   std::unique_ptr<core::UdsPosixServer> uds_server_;
-  std::unique_ptr<ScopedKeepAlive> daemon_keep_alive_;
-  std::unique_ptr<ScopedProfileKeepAlive> daemon_profile_keep_alive_;
+  std::unique_ptr<GadorBackground> background_;
 
   int64_t next_cdp_id_ = 1;
   std::map<int64_t, PendingCdpCall> pending_cdp_calls_;
   std::set<uint64_t> latched_agent_conns_;
+  base::WeakPtrFactory<ChromeBrowserMainExtraPartsAgentKernel> weak_factory_{
+      this};
 };
 
 }  // namespace agent_kernel

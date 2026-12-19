@@ -1,6 +1,6 @@
 """Gador 进程巡检、内存统计、UDS 状态探测与安全启停工具模块。
 
-纯 Python 3 标准库实现，不依赖任何 GTK/GI 绑定，供后台管理面板、
+纯 Python 3 标准库实现，不依赖任何 GTK/GI 绑定，供启动器、
 命令行状态检查及自动化测试复用。
 """
 
@@ -49,9 +49,18 @@ def resolve_paths(
         data_dir = os.environ.get("GADOR_DATA_DIR") or os.path.join(xdg_config, "gador")
 
     if not socket_path:
-        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+        if xdg_runtime is None:
+            candidate = f"/run/user/{os.getuid()}"
+            try:
+                info = os.lstat(candidate)
+                if (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                        and info.st_mode & 0o777 == 0o700):
+                    xdg_runtime = candidate
+            except OSError:
+                pass
         socket_path = os.environ.get("AGENT_KERNEL_SOCKET") or os.path.join(
-            xdg_runtime, "gador", "ctl.sock"
+            xdg_runtime or "/tmp", "gador", "ctl.sock"
         )
 
     return _normalize_dir(data_dir), _normalize_socket_path(socket_path)
@@ -698,3 +707,12 @@ def get_full_status(
         "socket_path": resolved_socket_path,
         "uds": uds_info,
     }
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="查看 Gador 进程与空间状态")
+    parser.add_argument("--data-dir")
+    parser.add_argument("--socket")
+    args = parser.parse_args()
+    print(json.dumps(get_full_status(args.data_dir, args.socket), ensure_ascii=False, indent=2))

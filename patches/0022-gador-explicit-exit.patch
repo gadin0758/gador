@@ -1,0 +1,49 @@
+--- a/chrome/browser/lifetime/application_lifetime.cc
++++ b/chrome/browser/lifetime/application_lifetime.cc
+@@ -8,6 +8,7 @@
+ #include <set>
+ #include <string>
+ 
++#include "base/command_line.h"
+ #include "base/logging.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
+@@ -61,7 +62,10 @@
+ #endif  // !BUILDFLAG(IS_ANDROID)
+   PrefService* pref_service = g_browser_process->local_state();
+   pref_service->SetBoolean(prefs::kRestartLastSessionOnShutdown, false);
+-  AttemptExitInternal(false);
++  // Gador keeps running after a normal last-window close. A user choosing
++  // Exit must still reach APP_TERMINATING after unload checks succeed.
++  AttemptExitInternal(
++      base::CommandLine::ForCurrentProcess()->HasSwitch("gador-background"));
+ }
+ 
+ void AttemptRelaunch() {
+--- a/chrome/browser/ui/views/app_menu/action_app_menu_manager.cc
++++ b/chrome/browser/ui/views/app_menu/action_app_menu_manager.cc
+@@ -240,8 +240,14 @@
+   AppMenuBuilder& AddHeader(
+       int string_id,
+       ui::ElementIdentifier element_id = ui::ElementIdentifier()) {
++    return AddHeader(l10n_util::GetStringUTF16(string_id), element_id);
++  }
++
++  AppMenuBuilder& AddHeader(
++      std::u16string label,
++      ui::ElementIdentifier element_id = ui::ElementIdentifier()) {
+     auto header_item = AppMenuActionItem::CreateHeader(
+-        l10n_util::GetStringUTF16(string_id), bg_color_, element_id);
++        std::move(label), bg_color_, element_id);
+     if (parent_) {
+       parent_->AddChild(std::move(header_item));
+     }
+@@ -676,7 +682,7 @@
+                  kColorAppMenuYourChromeBackground,
+                  kColorAppMenuYourChromeForeground)
+       .AddSection(DisplayType::kSection, [this](AppMenuBuilder& section) {
+-        section.AddHeader(IDS_APP_MENU_YOUR_CHROME_HEADER);
++        section.AddHeader(u"我的 Gador");
+ 
+         Profile* profile = browser_window_interface_->GetProfile();
+ 

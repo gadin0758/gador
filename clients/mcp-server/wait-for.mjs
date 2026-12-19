@@ -145,6 +145,12 @@ async function callWithAbort(client, method, params, timeoutMs, signal) {
   }
 }
 
+// For snapshot reads, never retry transport or authorization failures.
+export function isNavigationContextError(err) {
+  return err?.code === "ERR_INTERNAL" &&
+    TRANSIENT_CDP_INTERNAL_SNIPPETS.some((snippet) => String(err.message).includes(snippet));
+}
+
 /**
  * 判断异常是否属于可重试的瞬态错误（单次调用超时、传输层断连，或导航切换导致的 CDP 上下文销毁）。
  * 其余错误（其他内核硬错误、客户端已关闭、调用方取消及未编码的非传输层异常）均需立即原样抛出。
@@ -161,10 +167,7 @@ function isTransientError(err) {
     if (err.code === "ERR_TIMEOUT" || TRANSPORT_ERROR_CODES.has(err.code)) {
       return true;
     }
-    if (err.code === "ERR_INTERNAL") {
-      return TRANSIENT_CDP_INTERNAL_SNIPPETS.some((snippet) => msg.includes(snippet));
-    }
-    return false;
+    return isNavigationContextError(err);
   }
   if (NON_TRANSIENT_ERROR_SNIPPETS.some((snippet) => msg.includes(snippet))) {
     return false;

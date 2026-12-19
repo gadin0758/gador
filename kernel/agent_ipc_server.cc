@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -27,15 +28,13 @@
 #include "chrome/browser/agent_kernel/core/security_guard.h"
 #include "chrome/browser/agent_kernel/core/uds_posix_server.h"
 #include "chrome/browser/agent_kernel/network_tunnel_provider.h"
+#include "chrome/browser/agent_kernel/ui/gador_background.h"
 #include "chrome/browser/agent_kernel/ui/gador_native_ui_config.h"
-#include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
-#include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/themes/theme_service.h"
 #include "chrome/browser/themes/theme_service_factory.h"
 #include "chrome/common/pref_names.h"
 #include "components/bookmarks/common/bookmark_pref_names.h"
-#include "components/keep_alive_registry/keep_alive_types.h"
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/agent_worker_websocket_hook.h"
 #include "content/public/browser/browser_thread.h"
@@ -597,18 +596,14 @@ void ChromeBrowserMainExtraPartsAgentKernel::PostProfileInit(
   profile_ = profile;
   space_manager_ = AgentSpaceManagerFactory::GetForProfile(profile);
 
-  // In windowless daemon mode, keep the browser and initial profile alive
-  // silently in the background with zero visible windows.
-  if (daemon_mode_) {
-    if (!daemon_keep_alive_) {
-      daemon_keep_alive_ = std::make_unique<ScopedKeepAlive>(
-          KeepAliveOrigin::REMOTE_DEBUGGING, KeepAliveRestartOption::DISABLED);
-    }
-    if (!daemon_profile_keep_alive_) {
-      daemon_profile_keep_alive_ = std::make_unique<ScopedProfileKeepAlive>(
-          profile->GetOriginalProfile(),
-          ProfileKeepAliveOrigin::kRemoteDebugging);
-    }
+  const bool resident = base::CommandLine::ForCurrentProcess()->HasSwitch(
+      "gador-background");
+  if (daemon_mode_ || resident) {
+    const char* tray = std::getenv("GADOR_BG_TRAY");
+    background_ = std::make_unique<GadorBackground>(
+        profile->GetOriginalProfile(),
+        resident && space_manager_ && space_manager_->IsViewMountAvailable() &&
+            (!tray || std::string_view(tray) != "0"));
   }
 
   if (space_manager_) {
@@ -643,20 +638,42 @@ void ChromeBrowserMainExtraPartsAgentKernel::PostProfileInit(
       return HasPendingCdpCallsForPageOnUiThread(page_id);
     });
 
-    space_manager_->SetEventCallback([this](const std::string& event_name,
-                                            const std::string& params_json) {
-      if (!uds_server_) {
-        return;
-      }
-      auto params_val =
-          base::JSONReader::Read(params_json, base::JSON_PARSE_RFC);
-      base::DictValue frame;
-      frame.Set("event", event_name);
-      frame.Set("params",
-                params_val.has_value() ? std::move(*params_val)
-                                       : base::Value(base::DictValue()));
-      uds_server_->Broadcast(SerializeJson(frame));
-    });
+    space_manager_->SetEventCallback(
+        [this](const std::string& event_name, const std::string& params_json,
+               std::optional<uint64_t> recipient) {
+          if (!uds_server_ || !space_manager_) return;
+          auto params = base::JSONReader::ReadDict(params_json, base::JSON_PARSE_RFC);
+          if (!params) return;
+          // Resolve on the UI thread before enqueuing. Close/release paths
+          // capture the old connection before removing the page or its lease.
+          const auto* pid = params->FindString("pageId");
+          if (!recipient && pid) recipient = space_manager_->PageRecipient(*pid);
+          if (!recipient && !pid && event_name == "agent.updated") {
+            if (const auto* aid = params->FindString("agentId")) {
+              for (const auto& agent : space_manager_->ListAgents()) {
+                if (agent.agent_id == *aid) recipient = agent.connection_id;
+              }
+            }
+          }
+          const bool page_scoped = pid != nullptr;
+          base::DictValue frame;
+          frame.Set("event", event_name);
+          frame.Set("params", std::move(*params));
+          if (recipient) {
+            uds_server_->SendEventTo(*recipient, SerializeJson(frame));
+          } else if (!page_scoped && event_name == "takeover.changed") {
+            // A space-wide state transition contains no page payload.
+            const auto* sid = frame.FindDict("params")->FindString("spaceId");
+            if (!sid) return;
+            std::set<uint64_t> recipients{0};
+            for (const auto& page : space_manager_->ListPages(*sid)) {
+              auto target = space_manager_->PageRecipient(page.page_id);
+              if (target) recipients.insert(*target);
+            }
+            const auto json = SerializeJson(frame);
+            for (auto id : recipients) uds_server_->SendEventTo(id, json);
+          }
+        });
   }
 
   if (!uds_server_) {
@@ -706,8 +723,7 @@ void ChromeBrowserMainExtraPartsAgentKernel::PostMainMessageLoopRun() {
   cdp_bridge_.reset();
   space_manager_ = nullptr;
   profile_ = nullptr;
-  daemon_profile_keep_alive_.reset();
-  daemon_keep_alive_.reset();
+  background_.reset();
   network_tunnel_provider_.reset();
 }
 
@@ -789,6 +805,9 @@ std::vector<std::string> ChromeBrowserMainExtraPartsAgentKernel::
             if (!self->shutting_down_.load() && self->space_manager_) {
               for (const auto& [page_id, dialog] :
                    self->space_manager_->ListOpenDialogs()) {
+                // A fresh socket has no Agent identity. Only legacy dialogs
+                // that have never belonged to an Agent can be replayed here.
+                if (self->space_manager_->PageRecipient(page_id) != 0) continue;
                 base::DictValue params;
                 params.Set("pageId", page_id);
                 params.Set("type", dialog.type);
@@ -832,7 +851,8 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
     int32_t peer_pid,
     const std::string& request_json,
     ScopedReplyPromise reply_guard) {
-  if (shutting_down_.load() || !space_manager_) {
+  if (shutting_down_.load() || !space_manager_ ||
+      space_manager_->is_terminating()) {
     reply_guard.Resolve(
         MakeErrorReply(0, "ERR_INTERNAL", "AgentSpaceManager unavailable"));
     return;
@@ -902,6 +922,8 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
     features.Append("native-views-ui-bridge");
     features.Append("multi-agent-waiting-room");
     features.Append("exclusive-page-lease");
+    features.Append("owner-only-page-events");
+    features.Append("page-change-events");
     features.Append("persistent-ai-page-pool");
     features.Append("cross-domain-host-approval");
     features.Append("global-allowed-domains");
@@ -970,6 +992,7 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
         peer_pid > 0 ? peer_pid : params.FindInt("peerPid").value_or(0);
     if (connection_id != 0) {
       latched_agent_conns_.insert(connection_id);
+      if (uds_server_) uds_server_->MarkAgent(connection_id);
     }
     auto sess = space_manager_->RegisterAgent(name, ctype, connection_id,
                                               eff_pid, ttl, pref_id);
@@ -2022,7 +2045,7 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
           reply_guard.Release();
 
       auto handle_probe_meta = base::BindOnce(
-          [](ChromeBrowserMainExtraPartsAgentKernel* self,
+          [](base::WeakPtr<ChromeBrowserMainExtraPartsAgentKernel> self,
              int64_t rpc_id,
              std::string page_id,
              std::string orig_method,
@@ -2030,7 +2053,7 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
              std::string session_id,
              std::shared_ptr<std::promise<std::string>> prom,
              std::optional<base::DictValue> meta) {
-            if (self->shutting_down_.load(std::memory_order_relaxed) ||
+            if (!self || self->shutting_down_.load(std::memory_order_relaxed) ||
                 !self->space_manager_ || !self->cdp_bridge_) {
               if (prom) {
                 prom->set_value(MakeErrorReply(
@@ -2111,8 +2134,8 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
               }
             }
           },
-          base::Unretained(this), id, pid, cdp_method, std::move(orig_params),
-          orig_session_id, reply_promise);
+          weak_factory_.GetWeakPtr(), id, pid, cdp_method,
+          std::move(orig_params), orig_session_id, reply_promise);
 
       const std::string probe_expr = BuildInteractionProbeExpression(px, py);
       // 优先在 Chromium 隔离世界中执行交互探查，免疫页面 JS 对 DOM/原型链/JSON.stringify 的篡改。
@@ -2215,10 +2238,11 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
       ui_task_runner_->PostDelayedTask(
           FROM_HERE,
           base::BindOnce(
-              [](ChromeBrowserMainExtraPartsAgentKernel* self,
+              [](base::WeakPtr<ChromeBrowserMainExtraPartsAgentKernel> self,
                  int64_t pending_id, std::string page_id,
                  std::string msg_payload) {
-                if (self->shutting_down_.load(std::memory_order_relaxed) ||
+                if (!self ||
+                    self->shutting_down_.load(std::memory_order_relaxed) ||
                     !self->cdp_bridge_) {
                   return;
                 }
@@ -2238,7 +2262,7 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
                                 "to target"));
                 }
               },
-              base::Unretained(this), cdp_id, pid, payload),
+              weak_factory_.GetWeakPtr(), cdp_id, pid, payload),
           base::Milliseconds(700));
       return;
     }
@@ -2548,6 +2572,12 @@ void ChromeBrowserMainExtraPartsAgentKernel::DispatchRequestOnUiThread(
     if (!auth.ok) {
       reply_guard.Resolve(
           MakeErrorReply(id, auth.error_code, auth.message));
+      return;
+    }
+    if (params.FindBool("requireAssigned").value_or(false) &&
+        (!connection_id || space_manager_->PageRecipient(pid) != connection_id)) {
+      reply_guard.Resolve(MakeErrorReply(id, "ERR_HOST_ASSIGNMENT_REQUIRED",
+                                        "Snapshot requires an active page lease"));
       return;
     }
     if (!cdp_bridge_ || !space_manager_->EnsurePageAwake(pid)) {
@@ -2983,8 +3013,10 @@ void ChromeBrowserMainExtraPartsAgentKernel::OnCdpMessageOnUiThread(
     return;
   }
 
-  // Unsolicited CDP event -> broadcast to connected UDS clients.
-  if (uds_server_) {
+  // Never fan out CDP payloads across Agent connections.
+  if (uds_server_ && space_manager_) {
+    auto recipient = space_manager_->PageRecipient(page_id);
+    if (!recipient || space_manager_->IsPageInUserActiveSpace(page_id)) return;
     base::DictValue params;
     params.Set("pageId", page_id);
     params.Set("payload", std::move(*parsed));
@@ -2992,7 +3024,7 @@ void ChromeBrowserMainExtraPartsAgentKernel::OnCdpMessageOnUiThread(
     base::DictValue frame;
     frame.Set("event", "cdp.event");
     frame.Set("params", std::move(params));
-    uds_server_->Broadcast(SerializeJson(frame));
+    uds_server_->SendEventTo(*recipient, SerializeJson(frame));
   }
 }
 

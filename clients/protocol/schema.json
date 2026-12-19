@@ -301,6 +301,7 @@
         "pageId": "string",
         "maxElements": "number?",
         "maxTextChars": "number?",
+        "requireAssigned": "boolean?",
         "includeLinks": "boolean?"
       },
       "result": {
@@ -500,6 +501,7 @@
   },
   "events": [
     "page.created",
+    "page.changed",
     "page.closed",
     "dialog.opened",
     "dialog.closed",

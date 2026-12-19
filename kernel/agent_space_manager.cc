@@ -37,6 +37,7 @@
 #include "chrome/browser/agent_kernel/core/security_guard.h"
 #include "chrome/browser/agent_kernel/network_tunnel_provider.h"
 #include "chrome/browser/agent_kernel/ui/agent_view_window.h"
+#include "chrome/browser/lifetime/termination_notification.h"
 #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
 #include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
 #include "chrome/browser/profiles/profile.h"
@@ -241,6 +242,26 @@ base::FilePath ResolvePersistentGrantsPath() {
 }
 
 }  // namespace
+
+// Observe both detached and native pages without enabling DevTools domains.
+class PageFeedbackObserver final : public content::WebContentsObserver {
+ public:
+  PageFeedbackObserver(AgentSpaceManager* manager, const std::string& id,
+                       content::WebContents* wc)
+      : content::WebContentsObserver(wc), manager_(manager), id_(id) {}
+  void DidFinishNavigation(content::NavigationHandle* handle) override {
+    if (handle->IsInPrimaryMainFrame() && handle->HasCommitted())
+      manager_->NotifyPageChange(id_, "navigation");
+  }
+  void DidStopLoading() override { manager_->NotifyPageChange(id_, "loaded"); }
+  void TitleWasSet(content::NavigationEntry*) override {
+    manager_->NotifyPageChange(id_, "title");
+  }
+
+ private:
+  raw_ptr<AgentSpaceManager> manager_;
+  const std::string id_;
+};
 
 class NativeTabLifecycleObserver : public content::WebContentsObserver {
  public:
@@ -707,6 +728,10 @@ AgentSpaceManager::AgentSpaceManager(Profile* owner_profile)
           {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
            base::TaskShutdownBehavior::BLOCK_SHUTDOWN})),
       identity_idle_timeout_ms_(ResolveIdentityIdleTimeoutMs()) {
+  // Destroy offscreen WebContents before ProfileManager tears down OTR
+  // profiles. Waiting for the regular KeyedService shutdown is too late.
+  terminating_subscription_ = browser_shutdown::AddAppTerminatingCallback(
+      base::BindOnce(&AgentSpaceManager::Shutdown, base::Unretained(this)));
   // Idle discard and the memory budget stay off until the control plane
   // explicitly configures them.
   lifecycle_config_.discard_enabled = false;
@@ -795,14 +820,40 @@ void AgentSpaceManager::NotePageActivity(const std::string& page_id) {
   }
 }
 
+std::optional<uint64_t> AgentSpaceManager::PageRecipient(
+    const std::string& page_id) const {
+  auto page = pages_.find(page_id);
+  if (page == pages_.end()) return std::nullopt;
+  const auto& owner = page->second->assigned_agent_id;
+  if (owner.empty() && !page->second->released) return 0;
+  auto agent = agents_.find(owner);
+  if (agent == agents_.end() || !agent->second.connection_id) return std::nullopt;
+  return agent->second.connection_id;
+}
+
+void AgentSpaceManager::NotifyPageChange(const std::string& page_id,
+                                          const char* kind) {
+  auto recipient = PageRecipient(page_id);
+  if (!recipient || !*recipient || IsPageInUserActiveSpace(page_id)) return;
+  base::DictValue evt;
+  evt.Set("pageId", page_id);
+  evt.Set("kind", kind);
+  EmitEvent("page.changed", DictToJson(evt), recipient);
+}
+
 void AgentSpaceManager::EmitEvent(const std::string& event_name,
-                                  const std::string& params_json) const {
+                                  const std::string& params_json,
+                                  std::optional<uint64_t> recipient) const {
   if (event_callback_) {
-    event_callback_(event_name, params_json);
+    event_callback_(event_name, params_json, recipient);
   }
 }
 
 void AgentSpaceManager::Shutdown() {
+  if (terminating_) {
+    return;
+  }
+  terminating_ = true;
   lease_sweep_timer_.Stop();
   idle_discard_timer_.Stop();
   memory_pressure_timer_.Stop();
@@ -1360,12 +1411,12 @@ KernelOpResult AgentSpaceManager::CloseSpace(const std::string& space_id) {
 
   CancelLoginWatcher(safe_space_id);
 
-  std::vector<std::string> closed_page_ids;
+  std::vector<std::pair<std::string, std::optional<uint64_t>>> closed_page_ids;
   std::vector<content::WebContents*> native_tabs_to_close;
   for (auto pit = pages_.begin(); pit != pages_.end();) {
     if (pit->second->space_id == safe_space_id) {
       std::string pid = pit->first;
-      closed_page_ids.push_back(pid);
+      closed_page_ids.emplace_back(pid, PageRecipient(pid));
       if (page_detach_hook_) {
         page_detach_hook_(pid);
       }
@@ -1427,11 +1478,11 @@ KernelOpResult AgentSpaceManager::CloseSpace(const std::string& space_id) {
   }
   UpdateKeepAlives();
 
-  for (const auto& pid : closed_page_ids) {
+  for (const auto& [pid, recipient] : closed_page_ids) {
     base::DictValue evt;
     evt.Set("pageId", pid);
     evt.Set("spaceId", safe_space_id);
-    EmitEvent("page.closed", DictToJson(evt));
+    EmitEvent("page.closed", DictToJson(evt), recipient);
   }
   return KernelOpResult::Ok();
 }
@@ -1816,6 +1867,7 @@ KernelOpResult AgentSpaceManager::OpenPageInternal(
 
   if (native_wc) {
     record->native_tab_wc = native_wc;
+    record->feedback = std::make_unique<PageFeedbackObserver>(this, page_id, native_wc);
     record->owned_native_tab = true;
     record->view_attached = true;
     record->native_tab_observer =
@@ -1885,6 +1937,8 @@ content::WebContents* AgentSpaceManager::CapturePopupWebContents(
   record->space_id = space_id;
   record->viewport = viewport;
   record->web_contents = std::move(new_contents);
+  record->feedback = std::make_unique<PageFeedbackObserver>(this, page_id, record->web_contents.get());
+  record->released = pit->second->released;
   record->offscreen_host = std::move(offscreen_host);
   const bool is_blank_popup = target_url.empty() || target_url == "about:blank";
   record->saved_url =
@@ -1968,6 +2022,7 @@ KernelOpResult AgentSpaceManager::ClosePageInternal(
   if (page_detach_hook_) {
     page_detach_hook_(safe_page_id);
   }
+  const auto recipient = PageRecipient(safe_page_id);
   auto removed = std::move(it->second);
   pages_.erase(it);
   egress_guard_.ClearPage(space_id, safe_page_id);
@@ -2018,13 +2073,13 @@ KernelOpResult AgentSpaceManager::ClosePageInternal(
     tk_evt.Set("pageId", safe_page_id);
     tk_evt.Set("reason", "page_closed");
     tk_evt.Set("controlState", ControlStateToString(next_control_state));
-    EmitEvent("takeover.changed", DictToJson(tk_evt));
+    EmitEvent("takeover.changed", DictToJson(tk_evt), recipient);
   }
 
   base::DictValue evt;
   evt.Set("pageId", safe_page_id);
   evt.Set("spaceId", space_id);
-  EmitEvent("page.closed", DictToJson(evt));
+  EmitEvent("page.closed", DictToJson(evt), recipient);
   return KernelOpResult::Ok();
 }
 
@@ -2622,6 +2677,7 @@ KernelOpResult AgentSpaceManager::AttachNativeTab(
   record->page_id = page_id;
   record->space_id = target_space_id;
   record->native_tab_wc = web_contents;
+  record->feedback = std::make_unique<PageFeedbackObserver>(this, page_id, web_contents);
   record->owned_native_tab = false;
   record->view_attached = true;
   record->locked_domain =
@@ -2697,6 +2753,7 @@ KernelOpResult AgentSpaceManager::DetachNativeTabByPageId(
   if (page_detach_hook_) {
     page_detach_hook_(safe_page_id);
   }
+  const auto recipient = PageRecipient(safe_page_id);
   auto removed = std::move(it->second);
   pages_.erase(it);
   egress_guard_.ClearPage(space_id, safe_page_id);
@@ -2711,7 +2768,7 @@ KernelOpResult AgentSpaceManager::DetachNativeTabByPageId(
   evt.Set("pageId", safe_page_id);
   evt.Set("spaceId", space_id);
   evt.Set("detachedNativeTab", true);
-  EmitEvent("page.closed", DictToJson(evt));
+  EmitEvent("page.closed", DictToJson(evt), recipient);
   return KernelOpResult::Ok();
 }
 
@@ -2725,6 +2782,7 @@ void AgentSpaceManager::OnNativeTabDestroyed(const std::string& page_id) {
   if (page_detach_hook_) {
     page_detach_hook_(safe_page_id);
   }
+  const auto recipient = PageRecipient(safe_page_id);
   auto removed = std::move(it->second);
   pages_.erase(it);
   egress_guard_.ClearPage(space_id, safe_page_id);
@@ -2737,7 +2795,7 @@ void AgentSpaceManager::OnNativeTabDestroyed(const std::string& page_id) {
   base::DictValue evt;
   evt.Set("pageId", safe_page_id);
   evt.Set("spaceId", space_id);
-  EmitEvent("page.closed", DictToJson(evt));
+  EmitEvent("page.closed", DictToJson(evt), recipient);
 }
 
 std::vector<NativeTabInfo> AgentSpaceManager::ListNativeTabs() const {
@@ -3177,7 +3235,7 @@ AgentSessionInfo AgentSpaceManager::RegisterAgent(
     }
   }
   std::string aid = preferred_agent_id;
-  if (aid.empty() || agents_.contains(aid)) {
+  while (aid.empty() || agents_.contains(aid)) {
     aid = "ag_" + std::to_string(next_agent_seq_++);
   }
   AgentSessionInfo info;
@@ -3227,6 +3285,8 @@ KernelOpResult AgentSpaceManager::UnregisterAgent(
   }
   for (auto& [pid, page] : pages_) {
     if (page->assigned_agent_id == agent_id) {
+      if (page_detach_hook_) page_detach_hook_(pid);
+      page->released = true;
       page->assigned_agent_id.clear();
       page->assigned_agent_name.clear();
       if (released_pages) {
@@ -3236,7 +3296,7 @@ KernelOpResult AgentSpaceManager::UnregisterAgent(
       evt.Set("agentId", agent_id);
       evt.Set("pageId", pid);
       evt.Set("reason", "agent_exited");
-      EmitEvent("agent.leaseReleased", DictToJson(evt));
+      EmitEvent("agent.leaseReleased", DictToJson(evt), it->second.connection_id);
     }
   }
   for (auto nit = pending_navigations_.begin();
@@ -3329,6 +3389,16 @@ KernelOpResult AgentSpaceManager::AssignPage(
     return KernelOpResult::Error("ERR_AGENT_NOT_FOUND",
                                  "Target agent not found in Waiting Room");
   }
+  if (pit->second->assigned_agent_id != agent_id) {
+    const auto old = PageRecipient(page_id);
+    if (page_detach_hook_) page_detach_hook_(page_id);
+    if (old && *old) {
+      base::DictValue released;
+      released.Set("pageId", page_id);
+      released.Set("reason", "reassigned");
+      EmitEvent("agent.leaseReleased", DictToJson(released), old);
+    }
+  }
   pit->second->assigned_agent_id = ait->second.agent_id;
   pit->second->assigned_agent_name = ait->second.agent_name;
   if (pit->second->locked_domain.empty()) {
@@ -3396,6 +3466,9 @@ KernelOpResult AgentSpaceManager::ReleasePage(
         "ERR_PAGE_LOCKED_BY_OTHER_AGENT",
         "Cannot release a page exclusively leased by another AI agent");
   }
+  const auto previous = PageRecipient(page_id);
+  if (page_detach_hook_) page_detach_hook_(page_id);
+  pit->second->released = true;
   pit->second->assigned_agent_id.clear();
   pit->second->assigned_agent_name.clear();
   if (is_host && keep_persistent.has_value()) {
@@ -3417,7 +3490,7 @@ KernelOpResult AgentSpaceManager::ReleasePage(
   base::DictValue evt;
   evt.Set("pageId", page_id);
   evt.Set("reason", is_host ? "host_reclaimed" : "agent_released");
-  EmitEvent("agent.leaseReleased", DictToJson(evt));
+  EmitEvent("agent.leaseReleased", DictToJson(evt), previous);
   return KernelOpResult::Ok();
 }
 
@@ -3826,6 +3899,7 @@ bool AgentSpaceManager::BuildOffscreenWebContents(AgentPageRecord* page,
     web_contents->GetPrimaryMainFrame()->GetProcess()->SetIsUsed();
   }
 
+  page->feedback = std::make_unique<PageFeedbackObserver>(this, page->page_id, web_contents.get());
   page->web_contents = std::move(web_contents);
   page->offscreen_host = std::move(offscreen_host);
   return true;
@@ -4016,6 +4090,9 @@ void AgentSpaceManager::OnProcessTreePssMeasured(int64_t total_pss_bytes) {
 }
 
 void AgentSpaceManager::UpdateKeepAlives() {
+  if (terminating_) {
+    return;
+  }
   if (!spaces_.empty()) {
     if (!keep_alive_) {
       keep_alive_ = std::make_unique<ScopedKeepAlive>(

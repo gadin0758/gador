@@ -45,14 +45,7 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, HandleSignal);
   std::signal(SIGTERM, HandleSignal);
 
-  agent_kernel::core::UdsPosixServer* server_ptr = nullptr;
-  agent_kernel::core::RpcRouter router(
-      [&server_ptr](const std::string& event_json) {
-        if (server_ptr) {
-          server_ptr->Broadcast(event_json);
-        }
-      },
-      agent_kernel::core::RuntimeMode::kDaemon);
+  agent_kernel::core::RpcRouter router({}, agent_kernel::core::RuntimeMode::kDaemon);
   // 独立无界面核心守护进程默认无显示环境，诚实声明不可挂载视图；
   // 仅当显式传入 --view-mount-available（回归测试）时启用模拟挂载。
   router.SetViewMountAvailable(view_mount_available);
@@ -67,7 +60,11 @@ int main(int argc, char** argv) {
       },
       [&router]() { return router.BuildReconnectReplayEvents(); },
       [&router](uint64_t conn_id) { router.OnClientDisconnected(conn_id); });
-  server_ptr = &server;
+  router.SetDelivery(
+      [&server](uint64_t target, const std::string& json) {
+        server.SendEventTo(target, json);
+      },
+      [&server](uint64_t id) { server.MarkAgent(id); });
 
   std::string err;
   if (!server.Start(&err)) {
