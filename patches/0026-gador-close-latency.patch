@@ -1,0 +1,237 @@
+--- a/chrome/browser/ui/unload_controller.cc
++++ b/chrome/browser/ui/unload_controller.cc
+@@ -5,9 +5,12 @@
+ #include "chrome/browser/ui/unload_controller.h"
+ 
+ #include <algorithm>
++#include <memory>
++#include <vector>
+ 
+ #include "base/functional/bind.h"
+ #include "base/location.h"
++#include "base/supports_user_data.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/devtools/devtools_window.h"
+@@ -45,6 +48,7 @@
+ #include "components/tabs/public/tab_group.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "components/webapps/common/web_app_id.h"
++#include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_view_host.h"
+ #include "content/public/browser/web_contents.h"
+ #include "extensions/buildflags/buildflags.h"
+@@ -64,6 +68,11 @@
+ 
+ namespace {
+ 
++// One in-flight ClosePage per renderer. Keep each tab in the controller's
++// pending set until its ACK so that session restore still sees the full window.
++constexpr size_t kMaxParallelUnloads = 4;
++constexpr char kUnloadInFlight = 0;
++
+ // Returns a pair [last_window, last_window_for_profile] indicating if `browser`
+ // is the only browser in total and for this profile.
+ // Ignores browsers that are in the process of closing.
+@@ -856,19 +865,47 @@
+   // TODO(ojan): We should add a call to browser_shutdown::OnShutdownStarting
+   // somewhere around here so that we have accurate measurements of shutdown
+   // time.
+-  // TODO(ojan): We can probably fire all the unload events in parallel and
+-  // get a perf benefit from that in the cases where the tab hangs in it's
+-  // unload handler or takes a long time to page in.
+   TransitionTo(State::kRunningUnload);
+-  content::WebContents* const web_contents =
+-      *(tabs_needing_unload_fired_.begin());
+-  // Null check render_view_host here as this gets called on a PostTask and
+-  // the tab's render_view_host may have been nulled out.
+-  if (web_contents->GetPrimaryMainFrame()->GetRenderViewHost()) {
+-    web_contents->ClosePage();
+-  } else {
++
++  // Only overlap the committed phase. Beforeunload handlers are cancellable
++  // and must finish serially before any tab is told to close.
++  std::vector<content::RenderProcessHost*> busy;
++  for (const auto& tab : tabs_needing_unload_fired_) {
++    if (tab->GetUserData(&kUnloadInFlight)) {
++      busy.push_back(tab->GetPrimaryMainFrame()->GetProcess());
++      if (busy.size() >= kMaxParallelUnloads) {
++        return;
++      }
++    }
++  }
++
++  content::WebContents* web_contents = nullptr;
++  for (const auto& tab : tabs_needing_unload_fired_) {
++    if (!tab->GetUserData(&kUnloadInFlight) &&
++        std::ranges::find(busy, tab->GetPrimaryMainFrame()->GetProcess()) ==
++            busy.end()) {
++      web_contents = tab.get();
++      break;
++    }
++  }
++  if (!web_contents) {
++    return;  // A pending ACK will resume the queue.
++  }
++  if (!web_contents->GetPrimaryMainFrame()->GetRenderViewHost()) {
+     ClearUnloadState(web_contents, true);
++    return;
++  }
++  web_contents->SetUserData(&kUnloadInFlight,
++                            std::make_unique<base::SupportsUserData::Data>());
++  // ClosePage can re-enter synchronously and destroy this controller. Schedule
++  // the next slot first. A synchronous ACK invalidates this weak task.
++  if (busy.size() + 1 < kMaxParallelUnloads &&
++      busy.size() + 1 < tabs_needing_unload_fired_.size()) {
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&UnloadController::ProcessPendingTabs,
++                                  weak_factory_.GetWeakPtr(), false));
+   }
++  web_contents->ClosePage();
+ }
+ 
+ bool UnloadController::HasCompletedUnloadProcessing() const {
+@@ -896,7 +933,9 @@
+                                         bool process_now) {
+   if (is_attempting_to_close_browser()) {
+     RemoveFromSet(&tabs_needing_before_unload_fired_, web_contents);
+-    RemoveFromSet(&tabs_needing_unload_fired_, web_contents);
++    if (RemoveFromSet(&tabs_needing_unload_fired_, web_contents)) {
++      web_contents->RemoveUserData(&kUnloadInFlight);
++    }
+     if (process_now) {
+       ProcessPendingTabs(false);
+     } else {
+--- a/content/browser/devtools/render_frame_devtools_agent_host.cc
++++ b/content/browser/devtools/render_frame_devtools_agent_host.cc
+@@ -290,6 +290,37 @@
+ }
+ 
+ // static
++bool RenderFrameDevToolsAgentHost::HasOnlyUnpausedAutomation(
++    WebContents* web_contents) {
++  if (WebContentsDevToolsAgentHost::IsDebuggerAttached(web_contents)) {
++    return false;
++  }
++  auto* main = static_cast<WebContentsImpl*>(web_contents)->GetPrimaryMainFrame();
++  auto* host = FindAgentHost(main->frame_tree_node());
++  if (!host || host->is_debugger_paused_ || host->sessions().size() != 1) {
++    return false;
++  }
++  DevToolsSession* session = host->sessions().front();
++  using Transport = DevToolsAgentHostClient::PeerMetadata::TransportType;
++  if (session->GetRootSession() != session ||
++      session->GetClient()->GetPeerMetadata().transport_type !=
++          Transport::kInProcessAutomation) {
++    return false;
++  }
++
++  // A prompt may still be imminent even if no dialog is visible yet.
++  bool safe = true;
++  main->ForEachRenderFrameHostImpl([&](RenderFrameHostImpl* frame) {
++    auto* other = FindAgentHost(frame->frame_tree_node());
++    if (frame->CouldDisplayBeforeUnloadDialog() ||
++        (other && other != host && other->IsAttached())) {
++      safe = false;
++    }
++  });
++  return safe;
++}
++
++// static
+ void RenderFrameDevToolsAgentHost::AddAllAgentHosts(
+     DevToolsAgentHost::List* result) {
+   for (WebContentsImpl* wc : WebContentsImpl::GetAllWebContents()) {
+--- a/content/browser/devtools/render_frame_devtools_agent_host.h
++++ b/content/browser/devtools/render_frame_devtools_agent_host.h
+@@ -44,6 +44,7 @@
+   static bool WasEverAttachedToAnyFrame();
+ 
+   static bool IsDebuggerAttached(WebContents* web_contents);
++  static bool HasOnlyUnpausedAutomation(WebContents* web_contents);
+ 
+   static void AddAllAgentHosts(DevToolsAgentHost::List* result);
+ 
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -15,6 +15,7 @@
+ #include <variant>
+ #include <vector>
+ 
++#include "base/auto_reset.h"
+ #include "base/check.h"
+ #include "base/check_op.h"
+ #include "base/command_line.h"
+@@ -469,6 +470,10 @@
+ // processed by the renderer process.
+ constexpr base::TimeDelta kUnloadTimeout = base::Milliseconds(500);
+ 
++// UI thread only. Scope the exception to a single delegate query, never to
++// ordinary renderer hang reports or renderer-initiated ClosePage timeouts.
++const RenderFrameHostImpl* g_checking_tab_close_timeout = nullptr;
++
+ constexpr base::TimeDelta kSubframeProcessShutdownDelay = base::Seconds(2);
+ static_assert(kSubframeProcessShutdownDelay + kUnloadTimeout <
+                   RenderProcessHostImpl::kKeepAliveHandleFactoryTimeout,
+@@ -15717,9 +15722,22 @@
+       actual_navigation_start);
+ }
+ 
++bool RenderFrameHostImpl::IsHandlingTabCloseTimeout() const {
++  return g_checking_tab_close_timeout == this;
++}
++
+ void RenderFrameHostImpl::BeforeUnloadTimeout() {
+-  if (delegate_->ShouldIgnoreUnresponsiveRenderer()) {
+-    return;
++  // Inner delegate attach is subframe-only. A discard must be cancellable.
++  const bool closing_tab = is_waiting_for_beforeunload_completion_ &&
++                           IsOutermostMainFrame() &&
++                           !unload_ack_is_for_navigation_ &&
++                           !beforeunload_dialog_request_cancels_unload_;
++  {
++    base::AutoReset<const RenderFrameHostImpl*> scope(
++        &g_checking_tab_close_timeout, closing_tab ? this : nullptr);
++    if (delegate_->ShouldIgnoreUnresponsiveRenderer()) {
++      return;
++    }
+   }
+ 
+   SimulateBeforeUnloadCompleted(/*proceed=*/true);
+--- a/content/browser/renderer_host/render_frame_host_impl.h
++++ b/content/browser/renderer_host/render_frame_host_impl.h
+@@ -1254,6 +1254,9 @@
+   // fires, as the task can be delayed by task scheduling. See crbug.com/1056257
+   bool BeforeUnloadTimedOut() const;
+ 
++  // Only true within this frame's synchronous tab-close timeout check.
++  bool IsHandlingTabCloseTimeout() const;
++
+   // Whether the RFH is waiting for an unload ACK from the renderer.
+   bool IsWaitingForUnloadACK() const;
+ 
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -6526,6 +6526,11 @@
+ 
+   // TODO(pfeldman): Fix this to only return true if the renderer is *actually*
+   // sitting on a breakpoint. https://crbug.com/684202
++  if (GetPrimaryMainFrame()->IsHandlingTabCloseTimeout() &&
++      !IsJavaScriptDialogShowing() &&
++      RenderFrameDevToolsAgentHost::HasOnlyUnpausedAutomation(this)) {
++    return false;
++  }
+   return DevToolsAgentHost::IsDebuggerAttached(this);
+ }
+ 
+--- a/content/public/browser/devtools_agent_host_client.h
++++ b/content/public/browser/devtools_agent_host_client.h
+@@ -28,6 +28,8 @@
+       kUnknown,
+       kPipe,
+       kWebSocket,
++      // In-process automation, not an interactive debugger.
++      kInProcessAutomation,
+     };
+     TransportType transport_type = TransportType::kUnknown;
+     std::optional<net::IPEndPoint> peer_address;
