@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { reject } from "./observe.mjs";
 import { beginInspection, finishInspection } from "./page-inspection.mjs";
+import { hasSensitiveForm } from "./public-form.mjs";
 import { renderArchive, styleProperties } from "./archive-render.mjs";
 
 const LIMIT = 8 * 1024 * 1024;
@@ -11,10 +12,8 @@ let rendering = false;
 
 // This is the only function executed on the source page. Never serialize its
 // HTML, input state, scripts, frames, link targets or original resource URLs.
-function projectPage(properties, maxBytes) {
-  if (!document.body || document.querySelector(
-    'form:not([role="search"]),input[autocomplete="one-time-code"],input[autocomplete^="cc-"],[contenteditable=true]',
-  )) return { sensitive: true };
+function projectPage(properties, maxBytes, hasSensitiveForm) {
+  if (!document.body || hasSensitiveForm()) return { sensitive: true };
   const rows = [], styles = [], styleIds = new Map();
   let skippedImages = 0, pixels = 0, budget = maxBytes, visited = 0;
   function imageData(img) {
@@ -102,7 +101,60 @@ async function destination() {
   return path.join(root, "gador-" + randomUUID() + ".html");
 }
 
-async function buildOffline(client, args, render, standalone) {
+// Knowledge attachments are built only from the same reviewed fields as the
+// note. Never read the live DOM or pass through page-provided rows or styles.
+function projectReviewedArticle(doc) {
+  const { title = "", author = "", date = "", text, tables = [] } = doc;
+  if (![title, author, date, text].every(value => typeof value === "string") ||
+      !text.trim() || !Array.isArray(tables)) reject("Invalid reviewed article.");
+  const styles = [
+    [["max-width", "48rem"], ["margin", "auto"], ["padding", "1.5rem"],
+     ["line-height", "1.65"], ["overflow-wrap", "anywhere"], ["white-space", "pre-wrap"]],
+    [], [["color", "#475569"], ["font-size", "0.9rem"]],
+    [["border-collapse", "collapse"], ["margin", "1rem 0"]],
+    [["padding", "0.4rem 0.75rem"], ["border", "1px solid #94a3b8"]],
+  ];
+  const rows = [[-1, "article", 0]];
+  function add(parent, tag, value) {
+    if (rows.length >= 20000) reject("Reviewed article too large.");
+    return rows.push([parent, tag, value]) - 1;
+  }
+  function line(value, tag = "p", style = 2) {
+    if (value) add(add(0, tag, style), "#text", value);
+  }
+  line(title, "h1", 1);
+  line(author);
+  line(date);
+  if (doc.truncated) line("内容已截断，引用时请核对原文。");
+  if (doc.mergedCells) line("表格包含合并单元格，引用时请核对原表。");
+  line(text, "p", 1);
+  for (const table of tables) {
+    if (!Array.isArray(table)) reject("Invalid reviewed table.");
+    const body = add(add(0, "table", 3), "tbody", 1);
+    for (const row of table) {
+      if (!Array.isArray(row)) reject("Invalid reviewed row.");
+      const tr = add(body, "tr", 1);
+      for (const cell of row) {
+        if (typeof cell !== "string") reject("Invalid reviewed cell.");
+        add(add(tr, "td", 4), "#text", cell);
+      }
+    }
+  }
+  return { title: title.slice(0, 240), rows, styles, skippedImages: 0 };
+}
+
+async function projectLivePage(client, pageId) {
+  const res = await client.sendCdp(pageId, "Runtime.evaluate", {
+    expression: "(" + projectPage.toString() + ")(" + JSON.stringify(styleProperties) + "," + LIMIT + "," + hasSensitiveForm.toString() + ")",
+    returnByValue: true, timeout: 3500,
+  });
+  const page = res?.result?.value;
+  if (res?.exceptionDetails || !page || page.sensitive)
+    reject("Unavailable or sensitive page. No archive written.");
+  return page;
+}
+
+async function buildOffline(client, args, render, standalone, reviewed) {
   if (args?.confirm !== true || Object.keys(args).some(k => !["pageId", "confirm"].includes(k)))
     reject("Explicit user authorization required. Use only pageId and confirm: true.");
   if (rendering) reject("Another archive is being created. Please try again later.");
@@ -110,13 +162,10 @@ async function buildOffline(client, args, render, standalone) {
   try {
     const { pageId } = args;
     const ctx = await beginInspection(client, pageId);
-    const res = await client.sendCdp(pageId, "Runtime.evaluate", {
-      expression: "(" + projectPage.toString() + ")(" + JSON.stringify(styleProperties) + "," + LIMIT + ")",
-      returnByValue: true, timeout: 3500,
-    });
-    const page = res?.result?.value;
-    if (res?.exceptionDetails || !page || page.sensitive)
-      reject("Unavailable or sensitive page. No archive written.");
+    const source = reviewed ? (ctx.articleSource ?? ctx.source) : ctx.source;
+    if (reviewed && reviewed.source !== source)
+      reject("Reviewed article source changed.");
+    const page = reviewed ? projectReviewedArticle(reviewed) : await projectLivePage(client, pageId);
     if (page.limit || !Array.isArray(page.rows) || !page.rows.length ||
         page.rows.length > 20000 || !Array.isArray(page.styles) ||
         Buffer.byteLength(JSON.stringify(page)) > LIMIT ||
@@ -133,7 +182,7 @@ async function buildOffline(client, args, render, standalone) {
     const file = standalone ? await destination() : null;
     await finishInspection(client, pageId, ctx);
     // A knowledge attachment must remain in memory until the final review check.
-    if (!standalone) return {source:ctx.source, content:result.content};
+    if (!standalone) return { source, content: result.content };
     const fd = await fs.open(file, "wx", 0o600);
     try {
       await fd.writeFile(result.content);
@@ -153,6 +202,11 @@ async function buildOffline(client, args, render, standalone) {
   } finally {
     rendering = false;
   }
+}
+
+export async function captureReviewedArticle(client, args, doc, render = renderArchive) {
+  if (!doc || typeof doc.source !== "string") reject("A reviewed article is required.");
+  return buildOffline(client, args, render, false, doc);
 }
 
 export function captureOffline(client, args, render = renderArchive) {

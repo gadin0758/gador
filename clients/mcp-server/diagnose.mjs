@@ -1,15 +1,12 @@
 // One bounded sample in the owned top-level document. No CDP domain toggles,
 // console monkey-patches, reloads, network calls or retained page histories.
 import { beginInspection, finishInspection } from "./page-inspection.mjs";
+import { hasSensitiveForm } from "./public-form.mjs";
 import { reject } from "./observe.mjs";
 
 // This function is serialized and run in the renderer. Do not transfer page
 // text, error messages, URLs, headers, request bodies or exception objects.
-async function collect(ms) {
-  const sensitive = () =>
-    document.querySelector(
-      'form:not([role="search"]),input[autocomplete~="one-time-code" i],input[autocomplete*="cc-" i]',
-    ) || Array.from(document.querySelectorAll("input")).some(el => el.type === "password");
+async function collect(ms, sensitive) {
   if (sensitive()) return null;
   const errors = { script: 0, resource: 0, unhandledRejection: 0, csp: 0 };
   const hooks = {
@@ -155,7 +152,7 @@ export const diagnoseTool = {
       reject("sampleMs must be an integer from 0 to 3000.");
     const ctx = await beginInspection(client, pageId);
     const result = await client.sendCdp(pageId, "Runtime.evaluate", {
-      expression: "(" + collect.toString() + ")(" + sampleMs + ")",
+      expression: "(" + collect.toString() + ")(" + sampleMs + "," + hasSensitiveForm.toString() + ")",
       returnByValue: true, awaitPromise: true, silent: true, timeout: sampleMs + 1500,
     });
     if (result.exceptionDetails) reject("Page diagnostics unavailable.");

@@ -1,9 +1,24 @@
 import { context, publicSource, reject } from "./observe.mjs";
 
+// Derive the citation from the same verified frame as the inspection key.
+// Never carry over arbitrary parameters, fragments or ambiguous document IDs.
+function articleReference(url, source) {
+  const ids = [...url.searchParams].filter(([name]) =>
+    /^(?:id|(?:article|post|doc|document|news|report|notice)_?id|p)$/i.test(name));
+  let articleSource = source;
+  if (ids.length === 1) {
+    const [name, value] = ids[0];
+    if (/^(?:\d{1,18}|[a-z]{1,12}[-_]\d{1,12})$/i.test(value) &&
+        !/^(?:token|auth|session|secret|password|user|account|key|otp)[-_]/i.test(value))
+      articleSource += "?" + name + "=" + value;
+  }
+  return { articleSource, sourceSimplified: articleSource !== url.href };
+}
+
 // Require the kernel to verify the current connection, not just a page name.
 // The new inspection tools never promote, navigate or bypass a write policy.
 export async function beginInspection(client, pageId) {
-  const ctx = await context(client, pageId);
+  const ctx = await context(client, pageId, articleReference);
   if (ctx.policy !== "full") reject("Full page permission is required.");
   const { pages } = await client.call("page.list", {});
   const page = pages.find(p => p.pageId === pageId);

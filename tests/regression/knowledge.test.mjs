@@ -271,3 +271,58 @@ test("an unrelated space event during the initial ownership check does not cance
     await assert.rejects(same,/Review/);
   }
 });
+
+test("a revised tail beyond the display limit invalidates the review and becomes a new revision",async t=>{
+  const {review,invoke,details,doc,root}=fixture(t);
+  doc.truncated=true;
+  doc.text="甲".repeat(20000);
+  doc.contentDigest="a".repeat(64);
+  const old=await review();
+  const original=await invoke({...details,reviewId:old.reviewId});
+  const pending=await review();
+  assert.ok(pending.duplicate);
+  doc.contentDigest="b".repeat(64);
+  await assert.rejects(invoke({...details,reviewId:pending.reviewId}),/Article changed/);
+  const next=await review();
+  assert.equal(next.duplicate,false);
+  const revised=await invoke({...details,reviewId:next.reviewId});
+  assert.notEqual(revised.relativePath,original.relativePath);
+  assert.equal(fs.readdirSync(path.join(root,"金融")).length,2);
+});
+
+test("an incomplete projection cannot be approved or saved as a verified article",async t=>{
+  const {review,invoke,details,doc,root}=fixture(t);
+  const first=await review();
+  doc.incomplete=true;
+  doc.truncated=true;
+  await assert.rejects(invoke({...details,reviewId:first.reviewId}));
+  await assert.rejects(review(),/incomplete/i);
+  delete doc.incomplete;
+  await assert.rejects(review(),/incomplete/i);
+  assert.deepEqual(fs.readdirSync(path.join(root,"金融")),[]);
+});
+
+test("the attachment receives only the approved excerpt and a simplified reference is marked",async t=>{
+  const {doc,client,root,details}=fixture(t);
+  doc.sourceSimplified=true;
+  const tool=createKnowledgeTool({root,read:async()=>doc,archive:async(c,args,approved)=>{
+    assert.deepEqual(approved,doc);
+    return {source:approved.source,content:"<html>reviewed text only</html>"};
+  }});
+  const {reviewId}=await tool.invoke(client,{pageId:"p",action:"review"});
+  const saved=await tool.invoke(client,{pageId:"p",reviewId,...details,includeArchive:true});
+  const note=fs.readFileSync(path.join(root,saved.relativePath),"utf8");
+  assert.match(note,/来源链接已简化/);
+  assert.match(note,/审阅摘录/);
+});
+
+test("new full-content reviews recognize pre-upgrade short notes", async t => {
+  const {review,invoke,details,doc}=fixture(t);
+  const original=await invoke({...details,reviewId:(await review()).reviewId});
+  doc.contentDigest="e".repeat(64);
+  const next=await review();
+  assert.equal(next.duplicate,true);
+  const saved=await invoke({...details,reviewId:next.reviewId});
+  assert.equal(saved.status,"duplicate");
+  assert.equal(saved.relativePath,original.relativePath);
+});

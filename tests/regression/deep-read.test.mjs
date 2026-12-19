@@ -118,3 +118,62 @@ test("deep reader marks merged cells and drops oversize tables as a unit", async
   assert.equal(result.truncated, true);
   assert.equal(result.mergedCells, true);
 });
+
+test("full projection digest distinguishes changes past 20000 characters and ignores trailing blanks", async (t) => {
+  withInterpreter(t, "/nonexistent/gador-optional/bin/python");
+  const c = fixture();
+  const prefix = sentence.repeat(1000);
+  c.projection.blocks = [["p", prefix + "修订后净利润 18 亿元。"]];
+  const readLong = () => read(c, { maxChars: 20000 });
+  const first = await readLong();
+  assert.equal(first.text.length, 20000);
+  assert.equal(first.truncated, true);
+  assert.ok(!first.incomplete);
+  assert.match(first.contentDigest, /^[a-f0-9]{64}$/);
+  assert.equal((await read(c, { maxChars: 200 })).contentDigest, first.contentDigest);
+  c.projection.blocks[0][1] += " \r\n";
+  c.projection.blocks.push(["p", "\t\n"]);
+  assert.equal((await readLong()).contentDigest, first.contentDigest);
+  c.projection.blocks = [["p", prefix + "修订后净利润 19 亿元。"]];
+  const revised = await readLong();
+  assert.equal(first.text, revised.text);
+  assert.notEqual(revised.contentDigest, first.contentDigest);
+});
+
+test("table cells omitted from display still participate in the projection digest", async (t) => {
+  withInterpreter(t, "/nonexistent/gador-optional/bin/python");
+  const c = fixture();
+  const rows = [["注释", "金额（万元）"], ["财务".repeat(4100), "1.20"]];
+  c.projection.blocks = [["p", sentence.repeat(1000)], ["table", rows]];
+  const first = await read(c, { maxChars: 20000 });
+  assert.deepEqual(first.tables, []);
+  assert.ok(!first.incomplete);
+  rows[1][1] = "1.21";
+  const revised = await read(c, { maxChars: 20000 });
+  assert.deepEqual(revised.tables, first.tables);
+  assert.equal(revised.text, first.text);
+  assert.notEqual(revised.contentDigest, first.contentDigest);
+});
+
+test("incomplete collection is distinguishable from a short display budget", async (t) => {
+  withInterpreter(t, "/nonexistent/gador-optional/bin/python");
+  const c = fixture();
+  const preview = await read(c, { maxChars: 200 });
+  assert.equal(preview.truncated, true);
+  assert.ok(!preview.incomplete);
+  c.projection.truncated = true;
+  const partial = await read(c);
+  assert.equal(partial.incomplete, true);
+  assert.equal(partial.truncated, true);
+  assert.equal(partial.contentDigest, undefined);
+});
+
+test("article references retain the document number without the session or fragment",async t=>{
+  withInterpreter(t,"/nonexistent/gador-optional/bin/python");
+  const c=fixture();
+  c.url="https://example.test/article?id=sample-42&session=PRIVATE#private";
+  const result=await read(c);
+  assert.equal(result.source,"https://example.test/article?id=sample-42");
+  assert.equal(result.sourceSimplified,true);
+  assert.doesNotMatch(JSON.stringify(result),/PRIVATE|#private/);
+});

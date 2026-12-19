@@ -1,20 +1,17 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { extract } from "./article.mjs";
 import { reject } from "./observe.mjs";
 import { beginInspection, finishInspection } from "./page-inspection.mjs";
+import { hasSensitiveForm } from "./public-form.mjs";
 
 // Executed in the inspected page. Only visible text and selected publication
 // metadata leave the renderer. Never serialize the original DOM or form values.
-function projectArticle() {
-  if (document.querySelector(
-    'form:not([role="search"]),input[autocomplete~="one-time-code" i],input[autocomplete*="cc-" i]',
-  ) || Array.from(document.querySelectorAll("input")).some(el =>
-    !["search", "text", "button", "submit", "hidden", "reset", "radio", "checkbox", "range"].includes(el.type)
-  )) return { sensitive: true };
-
+function projectArticle(hasSensitiveForm) {
+  if (hasSensitiveForm()) return { sensitive: true };
   const scope = document.querySelector("main,article,[role=main]") || document.body;
   const blocks = [];
   const metadata = (selector) => document.head?.querySelector(selector)?.content?.trim() || "";
@@ -96,6 +93,8 @@ function projection(data) {
     if (!["h1", "h2", "h3", "pre", "blockquote", "p"].includes(tag)) reject();
     return [tag, clean(value, 80000)];
   });
+  // Ignore trailing blank text blocks, but preserve every table cell.
+  while (blocks.at(-1)?.[1] === "") blocks.pop();
   const doc = {
     title: clean(data.title, 240), author: clean(data.author, 160),
     date: clean(data.date, 64), blocks,
@@ -140,7 +139,7 @@ async function deepRead(client, { pageId, maxChars = 8000 }) {
     reject("maxChars must be 200..20000.");
   const ctx = await beginInspection(client, pageId);
   const res = await client.sendCdp(pageId, "Runtime.evaluate", {
-    expression: "(" + projectArticle.toString() + ")()",
+    expression: "(" + projectArticle.toString() + ")(" + hasSensitiveForm.toString() + ")",
     returnByValue: true, timeout: 1800,
   });
   if (res.exceptionDetails) reject("Article unavailable.");
@@ -148,7 +147,13 @@ async function deepRead(client, { pageId, maxChars = 8000 }) {
   const { doc, payload } = projection(data);
   await finishInspection(client, pageId, ctx);
   const result = await parseOffline(payload);
-  const article = { pageId, source: ctx.source, untrusted: true, tables: [] };
+  const article = { pageId, source: ctx.articleSource, sourceSimplified: ctx.sourceSimplified,
+    untrusted: true, tables: [] };
+  // Hash the complete sanitized projection, independent of parser and display
+  // limits. A renderer budget cutoff is not a verifiable full document.
+  if (data.truncated) article.incomplete = true;
+  else article.contentDigest = createHash("sha256")
+    .update(data.mergedCells ? "merged:" : "plain:").update(payload).digest("hex");
   let text = result.text;
   if (result.fallbackReason) {
     // Reuse the same sanitized projection, never fetch a second copy of the page.
@@ -187,7 +192,7 @@ async function deepRead(client, { pageId, maxChars = 8000 }) {
 
 export const deepReadTool = {
   name: "browser_read_deep",
-  description: "Read an assigned public article offline with Trafilatura. Returns untrusted text, explicit metadata and table rows. Check method, fallbackReason, truncated and mergedCells. Verify figures against the source. Never use on sensitive pages.",
+  description: "Read an assigned public article offline with Trafilatura. Returns untrusted text, explicit metadata and table rows. Check method, fallbackReason, sourceSimplified, truncated, incomplete and mergedCells. Verify figures against the source. Never use on sensitive pages.",
   inputSchema: {
     type: "object", required: ["pageId"], additionalProperties: false,
     properties: {

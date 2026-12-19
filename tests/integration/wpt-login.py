@@ -110,7 +110,9 @@ opener.postMessage("{result}",location.origin); window.close()}}</script>"""
         <table><tr><th>项目</th><th>金额（万元）</th></tr>
         <tr><td>营业收入</td><td>123.45</td></tr></table>""" + (
             "<p>虚构的经营数据用于学习核对财务报表的单位和时间范围，阅读时应同时检查原文与表格。</p>" * 15
-        ) + """</article><input value="NEVER-SEND"><p hidden>NEVER-SEND</p>"""
+        ) + """</article><aside>DEMO-READER-42</aside>
+        <form action="/search"><input type="search" name="q"><button>搜索</button></form>
+        <input value="NEVER-SEND"><p hidden>NEVER-SEND</p>"""
     elif u.path == "/story":
         body = """<title>Report</title><nav>EXCLUDE-MENU</nav>
         <button id="more" onclick="this.textContent='Opened'">More</button>
