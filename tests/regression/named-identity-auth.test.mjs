@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -167,8 +168,6 @@ test("Suite 1: C++20 Daemon UDS Contract — Named Identity, Scoped Projection, 
   ]);
   const client = new AgentKernelClient({ socketPath: sockGui });
   const headlessClient = new AgentKernelClient({ socketPath: sockHeadless });
-  const events = [];
-  client.on("event", (evt) => events.push(evt));
 
   t.after(async () => {
     await client.close();
@@ -539,21 +538,19 @@ test("Suite 1: C++20 Daemon UDS Contract — Named Identity, Scoped Projection, 
       cdpParams: { url: "https://example-auth.test/dashboard" },
     });
     await sleep(110);
-    // Trigger evaluation tick after stableMs elapsed.
-    await client.call("cdp.send", {
-      pageId: loginRes.pageId,
-      fromHost: true,
-      cdpMethod: "Page.navigate",
-      cdpParams: { url: "https://example-auth.test/dashboard" },
-    });
-
-    const autoCompletedEvt = events.find(
-      (e) =>
-        e.event === "space.loginCompleted" &&
-        e.params?.spaceId === sp.spaceId &&
-        e.params?.trigger === "auto"
-    );
-    assert.ok(autoCompletedEvt, "Expected auto space.loginCompleted event");
+    // UDS prioritizes RPC replies over event frames. Subscribe before the
+    // triggering call and require both frames, in either order.
+    const [[autoEvent]] = await Promise.all([
+      once(client, "space.loginCompleted", { signal: AbortSignal.timeout(3000) }),
+      client.call("cdp.send", {
+        pageId: loginRes.pageId,
+        fromHost: true,
+        cdpMethod: "Page.navigate",
+        cdpParams: { url: "https://example-auth.test/dashboard" },
+      }),
+    ]);
+    assert.equal(autoEvent.spaceId, sp.spaceId);
+    assert.equal(autoEvent.trigger, "auto");
     const afterAuto = await client.listSpaces();
     assert.equal(
       afterAuto.spaces.find((s) => s.spaceId === sp.spaceId)?.controlState,
@@ -573,17 +570,15 @@ test("Suite 1: C++20 Daemon UDS Contract — Named Identity, Scoped Projection, 
     );
     assert.equal(loginManual.controlState, "USER_ACTIVE");
 
-    const done = await client.completeLogin(spManual.spaceId, "manual_button");
+    const [[manualEvent], done] = await Promise.all([
+      once(client, "space.loginCompleted", { signal: AbortSignal.timeout(3000) }),
+      client.completeLogin(spManual.spaceId, "manual_button"),
+    ]);
     assert.equal(done.ok, true);
     assert.equal(done.controlState, "AGENT_RUNNING");
     assert.equal(done.trigger, "manual_button");
-    const manualEvt = events.find(
-      (e) =>
-        e.event === "space.loginCompleted" &&
-        e.params?.spaceId === spManual.spaceId &&
-        e.params?.trigger === "manual_button"
-    );
-    assert.ok(manualEvt, "Expected manual_button space.loginCompleted event");
+    assert.equal(manualEvent.spaceId, spManual.spaceId);
+    assert.equal(manualEvent.trigger, "manual_button");
 
     await client.closeSpace(sp.spaceId);
     await client.closeSpace(spManual.spaceId);

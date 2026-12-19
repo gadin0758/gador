@@ -189,6 +189,20 @@
   let btnStop = null;
   let currentState = "IDLE";
 
+  // Keep sign-in and OAuth handoffs free of page controls, including SPA
+  // transitions. Match path segments only, never query values or fragments.
+  function isLoginRoute() {
+    const { pathname, search } = window.location;
+    if (/\/(?:login|log-in|signin|sign-in|servicelogin|interactivelogin|oauth2?|oidc|sso|saml|authorize|2fa|mfa)(?:\/|$)/i.test(pathname) ||
+        /\/auth(?:\/(?:callback|redirect|verify|challenge))?\/?$/i.test(pathname)) {
+      return true;
+    }
+    return /\/callback\/?$/i.test(pathname) && /[?&]state=/.test(search) &&
+      /[?&](?:code|error)=/.test(search);
+  }
+
+  let loginRoute = isLoginRoute();
+
   function isActiveStatus(st) {
     if (!st || st.pageCount === 0) return false;
     return st.state === "AGENT_RUNNING" || st.state === "USER_ACTIVE";
@@ -241,6 +255,7 @@
   }
 
   function applyStatus(st) {
+    if (loginRoute) return;
     if (!isActiveStatus(st)) {
       currentState = "IDLE";
       if (!root) return; // 尚未挂载：空闲状态不创建任何节点
@@ -270,7 +285,23 @@
     }
   });
 
-  chrome.runtime.sendMessage({ type: "GET_AI_STATUS" }, (resp) => {
-    if (resp?.status) applyStatus(resp.status);
+  function requestStatus() {
+    chrome.runtime.sendMessage({ type: "GET_AI_STATUS" }, (resp) => {
+      if (resp?.status) applyStatus(resp.status);
+    });
+  }
+
+  window.navigation?.addEventListener("currententrychange", () => {
+    const next = isLoginRoute();
+    if (next === loginRoute) return;
+    loginRoute = next;
+    if (loginRoute) {
+      host?.remove();
+      host = root = label = btnStop = null;
+      currentState = "IDLE";
+    } else {
+      requestStatus();
+    }
   });
+  if (!loginRoute) requestStatus();
 })();

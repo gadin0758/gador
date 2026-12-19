@@ -262,7 +262,7 @@ function parseStubElements(html) {
   return map;
 }
 
-function createContentHarness({ attachShadowError = null } = {}) {
+function createContentHarness({ attachShadowError = null, url = "https://example.org/" } = {}) {
   const source = readSource(CLIENT_CONTENT_PATH);
   const createdElements = [];
   const shadowRoots = [];
@@ -308,13 +308,20 @@ function createContentHarness({ attachShadowError = null } = {}) {
     getElementById: (id) => appended.find((node) => node && node.id === id) || null,
     documentElement: {
       appendChild: (node) => {
+        node.remove = () => appended.splice(appended.indexOf(node), 1);
         appended.push(node);
         return node;
       },
     },
   };
 
-  const window = {};
+  const routeListeners = [];
+  const window = {
+    location: new URL(url),
+    navigation: { addEventListener(name, fn) {
+      if (name === "currententrychange") routeListeners.push(fn);
+    } },
+  };
   window.top = window;
 
   const chrome = {
@@ -339,6 +346,10 @@ function createContentHarness({ attachShadowError = null } = {}) {
     sentMessages,
     pendingCallbacks,
     errors,
+    navigate: (path) => {
+      window.location.href = new URL(path, window.location).href;
+      for (const fn of routeListeners) fn();
+    },
     deliver: (msg) => {
       for (const fn of messageListeners) {
         try {
@@ -764,4 +775,53 @@ test("[d] content.js: ensureMounted 失败不留半初始化状态，下一次�
   assert.ok(root.classList.contains("visible"), "重试后应显示");
   assert.equal(root.dataset.state, "AGENT_RUNNING");
   assert.equal(typeof host.shadowRoot.getElementById("btn-stop").onclick, "function");
+});
+
+test("Google 及 Cloudflare 的 OIDC 主机在扩展清单中排除，验证和回调期间不加载光效脚本", () => {
+  const manifest = JSON.parse(readSource(path.join(REPO_ROOT, "clients/extension/manifest.json")));
+  const overlay = manifest.content_scripts.find((rule) => rule.js.includes("content.js"));
+  for (const origin of ["https://accounts.google.com", "https://oidc.iam.cfapi.net"]) {
+    assert.ok(overlay.exclude_matches.includes(origin + "/*"), origin);
+    assert.ok(!manifest.host_permissions.includes(origin + "/*"), origin);
+  }
+  assert.ok(!overlay.exclude_matches.includes("https://dash.cloudflare.com/*"));
+});
+
+test("第三方登录、二次验证和回调路径不请求 AI 状态，不挂载操作按钮", () => {
+  for (const url of [
+    "https://dash.cloudflare.com/login",
+    "https://dash.cloudflare.com/login/google",
+    "https://app.example.org/v3/signin/challenge/selection",
+    "https://app.example.org/o/oauth2/v2/auth",
+    "https://app.example.org/api/v1/sso/callback",
+    "https://app.example.org/auth/callback?state=test",
+    "https://app.example.org/oidc/callback",
+    "https://app.example.org/callback?code=test&state=test",
+  ]) {
+    const h = createContentHarness({ url });
+    h.deliver({ type: "GADOR_AI_STATUS", status: { state: "USER_ACTIVE", pageCount: 1 } });
+    assert.equal(h.sentMessages.length, 0, url);
+    assert.equal(h.createdElements.length, 0, url);
+  }
+});
+
+test("同一文档进入登录页时卸载光效，忽略在途状态，回到普通页恢复", () => {
+  const h = createContentHarness({ url: "https://dash.cloudflare.com/home?next=/login" });
+  const status = { state: "AGENT_RUNNING", pageCount: 1, runningCount: 1 };
+  h.deliver({ type: "GADOR_AI_STATUS", status });
+  assert.equal(h.appended.length, 1);
+  const late = h.lastCallback();
+  h.navigate("/login/google");
+  assert.equal(h.appended.length, 0);
+  late({ status });
+  h.deliver({ type: "GADOR_AI_STATUS", status });
+  assert.equal(h.appended.length, 0);
+  h.navigate("/login-history");
+  assert.equal(h.sentMessages.length, 2);
+  h.lastCallback()({ status });
+  assert.equal(h.appended.length, 1);
+  const fromLogin = createContentHarness({ url: "https://dash.cloudflare.com/login" });
+  fromLogin.navigate("/home");
+  fromLogin.lastCallback()({ status });
+  assert.equal(fromLogin.appended.length, 1);
 });
