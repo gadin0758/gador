@@ -1,4 +1,8 @@
 // MCP Tool catalog mapped 1:1 to clients/protocol/schema.json.
+import { diagnoseTool } from "./diagnose.mjs";
+import { archiveTool } from "./archive.mjs";
+import { deepReadTool } from "./deep-read.mjs";
+import { knowledgeTool } from "./knowledge.mjs";
 import {
   getModulesState,
   isModuleEnabled,
@@ -311,6 +315,10 @@ async function probeActiveFormSemantics(client, pageId) {
 }
 
 export const CORE_MCP_TOOLS = [
+  diagnoseTool,
+  archiveTool,
+  deepReadTool,
+  knowledgeTool,
   {
     name: "browser_capabilities",
     description:

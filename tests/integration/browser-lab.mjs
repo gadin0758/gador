@@ -155,6 +155,66 @@ async function testPrivateSessions(app) {
   }
 }
 
+async function testWebTools(app, spaceId) {
+  // Force a disposable vault and an archive folder, even when the host is configured.
+  const root = path.join(tmp, "vault");
+  for (const name of ["AI", "金融", "收件箱"]) fs.mkdirSync(path.join(root, name), { recursive: true });
+  process.env.GADOR_KNOWLEDGE_DIR = root;
+  process.env.GADOR_ARCHIVE_DIR = path.join(tmp, "archives");
+  const { pageId } = await client.openPage({spaceId,url:app+"/research?session=NEVER-SEND"});
+  for (let i=0;i<80;i++) {
+    if ((await client.call("page.snapshot",{pageId})).title==="Research") break;
+    await delay(100);
+  }
+  const diagnostics = await invoke("browser_diagnose",{pageId,sampleMs:650});
+  assert.equal(diagnostics.performance.navigationStatus,200);
+  assert.ok(diagnostics.network.failures.some(r=>r.status===404));
+  assert.ok(diagnostics.errors.script>0);
+  assert.doesNotMatch(JSON.stringify(diagnostics),/NEVER-SEND/);
+  console.log("web tools diagnostics passed");
+  const review = await invoke("browser_knowledge",{pageId,action:"review"});
+  const doc = review.article;
+  assert.equal(doc.method,"trafilatura");
+  assert.equal(doc.author,"夏月");
+  assert.equal(doc.date,"2025-11-23");
+  assert.deepEqual(doc.tables[0],[["项目","金额（万元）"],["营业收入","123.45"]]);
+  assert.doesNotMatch(JSON.stringify(doc),/NEVER-SEND/);
+  assert.deepEqual(fs.readdirSync(path.join(root,"金融")),[]);
+  await assert.rejects(()=>invoke("browser_save_offline",{pageId,confirm:false}));
+  assert.ok(review.collections.includes("金融"));
+  const decision={pageId,action:"save",collection:"金融",kind:"financial_report",
+    summary:"这是一份虚构经营数据表，可用于练习核对金额单位。",points:["营业收入为 123.45 万元。"],
+    reason:"有来源和带单位的数据表，归入金融。",tags:["财务分析"]};
+  const note=await invoke("browser_knowledge",{...decision,reviewId:review.reviewId,includeArchive:true});
+  assert.equal(note.status,"saved");
+  const file=path.join(root,note.relativePath);
+  const body=fs.readFileSync(file,"utf8");
+  assert.match(body,/AI 提炼/);
+  assert.match(body,/原表摘录/);
+  assert.match(body,/资料类型为财务报告/);
+  assert.equal(path.dirname(note.relativePath),"金融");
+  assert.deepEqual(fs.readdirSync(path.join(root,"AI")),[]);
+  assert.ok(!fs.existsSync(process.env.GADOR_ARCHIVE_DIR) ||
+    fs.readdirSync(process.env.GADOR_ARCHIVE_DIR).length===0);
+  assert.doesNotMatch(body,/NEVER-SEND/);
+  const attachment=path.join(path.dirname(file),note.attachment);
+  const html=fs.readFileSync(attachment,"utf8");
+  assert.match(html,/Content-Security-Policy/);
+  assert.doesNotMatch(html,/NEVER-SEND|<script\b|<form\b|<input\b/i);
+  assert.match(html,/123\.45/);
+  assert.match(html,/data:image\/png;base64,/);
+  assert.equal(fs.statSync(attachment).mode & 0o777,0o600);
+  assert.equal(fs.readdirSync(path.dirname(attachment)).length,1);
+  const next=await invoke("browser_knowledge",{pageId,action:"review"});
+  assert.ok(next.duplicate);
+  assert.equal((await invoke("browser_knowledge",{...decision,reviewId:next.reviewId})).status,"duplicate");
+  const login=await client.openPage({spaceId,url:app+"/login"});
+  for (const tool of ["browser_diagnose","browser_read_deep","browser_save_offline","browser_knowledge"])
+    await assert.rejects(()=>invoke(tool,{pageId:login.pageId,...(tool==="browser_save_offline"?{confirm:true}:tool==="browser_knowledge"?{action:"review"}:{})}));
+  report.webTools={diagnostics:"404 and script errors",reader:doc.method,archive:"singlefile",notes:1,topic:note.collection,kind:decision.kind,attachments:1,standaloneCopies:0,duplicate:"blocked",sensitivePages:"blocked"};
+}
+
+
 async function testAssistant(app) {
   client = new AgentKernelClient({ socketPath });
   await client.connect();
@@ -230,6 +290,7 @@ async function testAssistant(app) {
   const front = await client.call("page.snapshot", { pageId: layered });
   assert.equal(front.title, "Front");
   report.assistant.overlap = "only the front button was clickable by ref";
+  if (process.env.GADOR_WEB_TOOLS === '1') await testWebTools(app, spaceId);
   await client.closeSpace(spaceId);
   await testPrivateSessions(app);
 }
