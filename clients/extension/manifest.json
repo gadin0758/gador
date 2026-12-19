@@ -18,7 +18,11 @@
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*"],
-      "exclude_matches": ["http://127.0.0.1:43118/*"],
+      "exclude_matches": [
+        "http://127.0.0.1:43118/*",
+        "https://accounts.google.com/*",
+        "https://oidc.iam.cfapi.net/*"
+      ],
       "js": ["content.js"],
       "run_at": "document_idle"
     }
