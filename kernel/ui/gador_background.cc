@@ -14,6 +14,7 @@
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
+#include "chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h"
 #include "components/keep_alive_registry/keep_alive_types.h"
 #include "content/public/browser/browser_thread.h"
 #include "third_party/skia/include/core/SkBitmap.h"
@@ -116,8 +117,18 @@ void GadorBackground::ExecuteCommand(int command_id, int /*event_flags*/) {
       !browser_shutdown::IsTryingToQuit()) {
     // Leave the menu callback before closing widgets. Use the same command as
     // the application menu so downloads and beforeunload can still cancel.
-    content::GetUIThreadTaskRunner({})->PostTask(FROM_HERE,
-                                                 base::BindOnce(&chrome::Exit));
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce([] {
+          // A tab drag can veto window closure after Exit sets trying-to-quit,
+          // leaving both tray actions disabled. Check at dispatch so a retry
+          // after dropping the tab works, and coalesce queued quit requests.
+          if (browser_shutdown::HasShutdownStarted() ||
+              browser_shutdown::IsTryingToQuit() ||
+              TabDragController::IsActive()) {
+            return;
+          }
+          chrome::Exit();
+        }));
   }
 }
 

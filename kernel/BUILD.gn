@@ -57,6 +57,8 @@ source_set("agent_kernel") {
     "ui/gador_toolbar_controls.h",
   ]
 
+  deps = [ "//chrome/browser/ui/views/tabs/dragging" ]
+
   public_deps = [
     "//base",
     "//cc/paint",
